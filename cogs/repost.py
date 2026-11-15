@@ -425,7 +425,9 @@ class Repost(commands.Cog):
 
             await self._delete(status)
             try:
-                await ctx.send(file=file)
+                await ctx.send(
+                    content=f"-# Reposted by {ctx.author.mention}", file=file
+                )
             except discord.HTTPException:
                 logger.exception("[Repost] Discord rejected the video upload for %s", url)
                 await ctx.send(view=self._view("❌ Discord rejected the video upload."))

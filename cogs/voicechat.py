@@ -1086,6 +1086,24 @@ class Voicechat(commands.Cog):
         query: Optional[str] = None,
     ):
         """Plays an attached audio file or direct audio URL and queues it if another song is playing."""
+        # Music lives in the station now: its interface channel is the one place
+        # songs are queued, so /play here would only spin up a second, quieter
+        # player that nobody is watching. Point people at the channel instead.
+        if ctx.guild is not None:
+            from cogs.station import interface_channel_id
+
+            channel_id = interface_channel_id(
+                getattr(self.bot, "dash_settings", None), ctx.guild.id
+            )
+            if channel_id is not None:
+                # Only an interaction can answer privately; a prefix reply has
+                # to be a normal message.
+                answer = {"ephemeral": True} if ctx.interaction is not None else {}
+                await ctx.send(
+                    f"Go to <#{channel_id}> and use that to queue songs.", **answer
+                )
+                return
+
         # Attachment path: preserve prefix behavior using the invoking message.
         if ctx.message and ctx.message.attachments:
             attachment = ctx.message.attachments[0]

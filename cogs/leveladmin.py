@@ -15,12 +15,15 @@
     !admin disable <command>        disable a command for this server
     !admin enable <command>         re-enable it here
     !admin serverpfp <image|url>    the bot's avatar for this server only
+    !admin serverbanner <image|url> the bot's banner here (``remove`` clears it)
     !admin servername <name>        the bot's nickname here
     !admin status <text>            pin a status on the bot until it restarts
     !admin resetstatus              hand the presence back to the rotation
     !admin allow <id>               add a user ID to the bot admin list
     !admin deny <id>                remove them from it
     !admin admins                   list the IDs that were added
+    !admin crashadmin add|remove <id>  who may use !crashadmin (and nothing else)
+    !admin crashadmin               list the crash panel's own admins
     !admin logs                     which servers are left out of the command log
     !admin logs exclude <id>        stop logging one server's commands
     !admin logs include <id>        log that server again
@@ -587,10 +590,12 @@ class Admin(commands.Cog):
                 f"-# `{PREFIX}admin rolelevel <level> @Role` · reward a role\n"
                 f"-# `{PREFIX}admin disable|enable <command>` · per-server toggles\n"
                 f"-# `{PREFIX}admin serverpfp <image>` · per-server avatar\n"
+                f"-# `{PREFIX}admin serverbanner <image>` · per-server banner\n"
                 f"-# `{PREFIX}admin servername <name>` · per-server nickname\n"
                 f"-# `{PREFIX}admin status <text>` · pin a status until restart\n"
                 f"-# `{PREFIX}admin resetstatus` · back to the rotating status\n"
                 f"-# `{PREFIX}admin allow|deny <id>` · add or remove a bot admin\n"
+                f"-# `{PREFIX}admin crashadmin add|remove <id>` · crash panel access\n"
                 f"-# `{PREFIX}admin logs exclude|include <id>` · command log\n"
                 f"-# `{PREFIX}admin panel [member]` · edit balances, XP, jobs, items"
             )
@@ -1012,6 +1017,130 @@ class Admin(commands.Cog):
         )
 
     # ------------------------------------------------------------------
+    # Crash panel access
+    # ------------------------------------------------------------------
+    async def _show_crash_admins(self, ctx: commands.Context) -> None:
+        """The crash-admin list, plus how to change it."""
+        added = sorted(getattr(self.bot, "crash_admin_ids", None) or ())
+        if added:
+            body = "\n".join(f"> <@{user_id}> · `{user_id}`" for user_id in added)
+        else:
+            body = "> No crash admins added yet."
+        await ctx.send(
+            view=panel(
+                discord.ui.TextDisplay(
+                    f"# 🚀 Crash admins\n"
+                    f"{body}\n\n"
+                    f"-# Add one with `{PREFIX}admin crashadmin add <id>`, remove "
+                    f"with `{PREFIX}admin crashadmin remove <id>`. That grant "
+                    f"covers `{PREFIX}crashadmin` only. Discord team owners are "
+                    "always admins."
+                )
+            )
+        )
+
+    @admin.group(
+        name="crashadmin", aliases=("crashadmins",), invoke_without_command=True
+    )
+    async def crashadmin(self, ctx: commands.Context) -> None:
+        """List who may use `!crashadmin`."""
+        await self._show_crash_admins(ctx)
+
+    async def _crash_admin_target(
+        self, ctx: commands.Context, query: str
+    ) -> int | None:
+        """Resolve a mention, a bare ID or a member name to one user ID."""
+        user_id = self._parse_id(query)
+        if user_id is not None:
+            return user_id
+        member = await self._target(ctx, (query or "").strip())
+        return member.id if member is not None else None
+
+    @crashadmin.command(name="add", aliases=("allow",))
+    async def crashadmin_add(
+        self, ctx: commands.Context, *, user: str = ""
+    ) -> None:
+        """Give someone the crash panel, and nothing else from the admin tools.
+
+        Usage: `{PREFIX}admin crashadmin add @user`.
+        """
+        if not (user or "").strip():
+            await ctx.send(
+                view=notice(f"Usage: `{PREFIX}admin crashadmin add @user`.")
+            )
+            return
+        user_id = await self._crash_admin_target(ctx, user)
+        if user_id is None:
+            return
+        try:
+            added = await self.bot.add_crash_admin(user_id)
+        except RuntimeError:
+            await ctx.send(
+                view=notice("The settings store isn't ready yet — try again.")
+            )
+            return
+        if not added:
+            await ctx.send(
+                view=notice(f"<@{user_id}> is already a crash admin.", emoji="ℹ️")
+            )
+            return
+        await ctx.send(
+            view=panel(
+                discord.ui.TextDisplay(
+                    f"# ✅ Crash admin added\n"
+                    f"> <@{user_id}> can now use `{PREFIX}crashadmin`.\n"
+                    f"-# That is the only admin command they get. Remove with "
+                    f"`{PREFIX}admin crashadmin remove {user_id}`."
+                ),
+                won=True,
+            )
+        )
+
+    @crashadmin.command(name="remove", aliases=("deny",))
+    async def crashadmin_remove(
+        self, ctx: commands.Context, *, user: str = ""
+    ) -> None:
+        """Take the crash panel back off someone.
+
+        Usage: `{PREFIX}admin crashadmin remove @user`.
+        """
+        if not (user or "").strip():
+            await ctx.send(
+                view=notice(f"Usage: `{PREFIX}admin crashadmin remove @user`.")
+            )
+            return
+        user_id = await self._crash_admin_target(ctx, user)
+        if user_id is None:
+            return
+        try:
+            removed = await self.bot.remove_crash_admin(user_id)
+        except RuntimeError:
+            await ctx.send(
+                view=notice("The settings store isn't ready yet — try again.")
+            )
+            return
+        if not removed:
+            await ctx.send(
+                view=notice(f"<@{user_id}> isn't on the crash admin list.", emoji="ℹ️")
+            )
+            return
+        await ctx.send(
+            view=panel(
+                discord.ui.TextDisplay(
+                    f"# 🚫 Crash admin removed\n"
+                    f"> <@{user_id}> no longer has the crash panel.\n"
+                    "-# Discord team owners always keep their access."
+                ),
+                won=True,
+            )
+        )
+
+    @crashadmin.command(name="list", aliases=("admins",))
+    async def crashadmin_list(self, ctx: commands.Context) -> None:
+        """Show the user IDs that can use the crash panel."""
+        await self._show_crash_admins(ctx)
+
+    # ------------------------------------------------------------------
     # The developer-channel command log
     # ------------------------------------------------------------------
     @admin.group(name="logs", aliases=("commandlog",), invoke_without_command=True)
@@ -1179,7 +1308,7 @@ class Admin(commands.Cog):
                 return None
         return None
 
-    @admin.command(name="serverpfp", aliases=("serverbanner",))
+    @admin.command(name="serverpfp")
     async def serverpfp(self, ctx: commands.Context, *, image: str = "") -> None:
         """Set the bot's profile picture for this server only.
 
@@ -1216,6 +1345,53 @@ class Admin(commands.Cog):
                     "# 🖼️ Server profile picture set\n"
                     f"> My avatar is now custom to **{ctx.guild.name}**."
                 ),
+                won=True,
+            )
+        )
+
+    @admin.command(name="serverbanner")
+    async def serverbanner(self, ctx: commands.Context, *, image: str = "") -> None:
+        """Set the bot's banner for this server only.
+
+        Usage: `{PREFIX}admin serverbanner` with an image attached,
+        `{PREFIX}admin serverbanner <image url>`, or
+        `{PREFIX}admin serverbanner remove` to clear it again.
+        """
+        if ctx.guild is None:
+            await ctx.send(view=notice("That's a per-server setting."))
+            return
+        clearing = (image or "").strip().lower() in {"remove", "clear", "none"}
+        data = None if clearing else await self._read_image(ctx, image)
+        if data is None and not clearing:
+            await ctx.send(
+                view=notice(
+                    "Attach an image or give me an image URL — "
+                    f"`{PREFIX}admin serverbanner https://…`, or "
+                    f"`{PREFIX}admin serverbanner remove` to clear it."
+                )
+            )
+            return
+        try:
+            await ctx.guild.me.edit(
+                banner=data, reason=f"Per-server banner set by {ctx.author}"
+            )
+        except discord.Forbidden:
+            await ctx.send(
+                view=notice("I don't have permission to change my server banner.")
+            )
+            return
+        except discord.HTTPException as error:
+            await ctx.send(view=notice(f"Discord refused that image: `{error}`"))
+            return
+        if clearing:
+            headline = "🧹 Server banner removed"
+            body = f"> **{ctx.guild.name}** is back to the default bannerless profile."
+        else:
+            headline = "🖼️ Server banner set"
+            body = f"> My banner is now custom to **{ctx.guild.name}**."
+        await ctx.send(
+            view=panel(
+                discord.ui.TextDisplay(f"# {headline}\n{body}"),
                 won=True,
             )
         )

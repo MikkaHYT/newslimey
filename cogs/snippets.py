@@ -354,6 +354,9 @@ class SnippetCache:
                 if filename and not (SNIPPET_CACHE_DIR / str(filename)).is_file():
                     logger.info("[Snippets] Cached media for '%s' is gone; re-resolving", path)
                     return None
+            if not all(media_cache.url_is_current(entry.get("media_url")) for entry in entries):
+                logger.info("[Snippets] Cached links for '%s' point at another bucket; re-resolving", path)
+                return None
         return [dict(entry) for entry in entries]
 
     async def set_folder(
@@ -1081,6 +1084,7 @@ class Snippets(commands.Cog):
         cached = self._snippet_cache.get_folder(folder_path, mode)
         if cached is not None:
             logger.debug("[Snippets] Cache hit for folder '%s'", folder_path)
+            await self._refresh_hosted(cached)
             return cached
 
         items = await self.browse_path(folder_path)
@@ -1105,6 +1109,26 @@ class Snippets(commands.Cog):
         ttl = FAILED_DOWNLOAD_TTL if len(snippets) < len(video_items) else None
         await self._snippet_cache.set_folder(folder_path, snippets, mode, ttl=ttl)
         return snippets
+
+    async def _refresh_hosted(self, entries: list[dict[str, Any]]) -> None:
+        """Put back any cached snippet the bucket's expiry has deleted.
+
+        A cached folder is answered without touching the bucket, so a purged
+        object would otherwise be handed out as a dead link. Re-uploading goes
+        through ``media_cache``, which re-encodes it first.
+        """
+        filenames = [str(entry["file"]) for entry in entries if entry.get("file")]
+        if not filenames:
+            return
+        await asyncio.gather(
+            *(
+                media_cache.ensure_media(
+                    "Snippets", filename, SNIPPET_CACHE_DIR / filename
+                )
+                for filename in filenames
+            ),
+            return_exceptions=True,
+        )
 
     async def find_era(self, query: str) -> dict[str, Any] | None:
         # Do not build the complete song-folder index here. That requires

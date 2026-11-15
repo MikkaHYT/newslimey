@@ -297,84 +297,79 @@ class Fun(commands.Cog, name="Fun"):
         )
         await ctx.reply(embed=embed, view=GayTimeView())
 
+    async def judge_meter(
+        self,
+        kind: str,
+        member: discord.Member,
+        channel: discord.abc.Messageable,
+        *,
+        low: int = 0,
+        high: int = 100,
+    ) -> int | None:
+        """The AI's number for a member metre, or ``None`` when it cannot answer."""
+        cog = self.bot.get_cog("AI")
+        if cog is None:
+            return None
+        try:
+            return await cog.decide_meter_value(kind, [member], low, high, channel)
+        except Exception:
+            logger.exception("The AI could not judge the %s metre", kind)
+            return None
+
     @commands.command(
         name="gay", aliases=["gayrate"], description="Estimates how homosexual a user is"
     )
     async def random_percentage(self, ctx: Context, member: discord.Member = None):
-        """Estimates how homosexual a user is"""
-        percentage = random.randrange(100)
-        color = discord.Color.blurple()
-        if isinstance(ctx.channel, discord.DMChannel):
-            color = discord.Color.blurple()
-        else:
-            color = (
-                ctx.author.top_role.color
-                if ctx.author.top_role
-                else discord.Color.blurple()
+        """Estimate how homosexual a user is from their recent chat in this channel."""
+        target = member or ctx.author
+        async with ctx.typing():
+            percentage = await self.judge_meter("gay", target, ctx.channel)
+        if percentage is None:
+            await Embeds.error(
+                ctx,
+                "The AI couldn't judge that right now. Try again in a moment.",
+                title="Error!",
+                reply=True,
             )
-        if member is None:
-            if percentage > 50:
-                embed = discord.Embed(
-                    description=f"are {percentage}% gay :rainbow:", color=color
-                )
-                embed.set_author(
-                    name=f"You", icon_url=self.utils.get_avatar_url(ctx.author)
-                )
-                await ctx.reply(embed=embed)
-            else:
-                embed = discord.Embed(description=f"are {percentage}% gay", color=color)
-                embed.set_author(
-                    name=f"You", icon_url=self.utils.get_avatar_url(ctx.author)
-                )
-                await ctx.reply(embed=embed)
-        elif member == ctx.author:
-            if percentage > 50:
-                embed = discord.Embed(
-                    description=f"are {percentage}% gay :rainbow:", color=color
-                )
-                embed.set_author(
-                    name=f"You", icon_url=self.utils.get_avatar_url(ctx.author)
-                )
-                await ctx.reply(embed=embed)
-            else:
-                embed = discord.Embed(description=f"are {percentage}% gay", color=color)
-                embed.set_author(
-                    name=f"You", icon_url=self.utils.get_avatar_url(ctx.author)
-                )
-                await ctx.reply(embed=embed)
-        elif member != ctx.author:
-            if percentage > 50:
-                embed = discord.Embed(
-                    description=f"is {percentage}% gay :rainbow:", color=color
-                )
-                embed.set_author(
-                    name=f"{member.display_name}",
-                    icon_url=self.utils.get_avatar_url(member),
-                )
-                await ctx.reply(embed=embed)
-            else:
-                embed = discord.Embed(description=f"is {percentage}% gay", color=color)
-                embed.set_author(
-                    name=f"{member.display_name}",
-                    icon_url=self.utils.get_avatar_url(member),
-                )
-                await ctx.reply(embed=embed)
+            return
+
+        color = discord.Color.blurple()
+        if not isinstance(ctx.channel, discord.DMChannel) and ctx.author.top_role:
+            color = ctx.author.top_role.color
+        rainbow = " :rainbow:" if percentage > 50 else ""
+        if target.id == ctx.author.id:
+            embed = discord.Embed(
+                description=f"are {percentage}% gay{rainbow}", color=color
+            )
+            embed.set_author(name="You", icon_url=self.utils.get_avatar_url(ctx.author))
+        else:
+            embed = discord.Embed(
+                description=f"is {percentage}% gay{rainbow}", color=color
+            )
+            embed.set_author(
+                name=target.display_name,
+                icon_url=self.utils.get_avatar_url(target),
+            )
+        await ctx.reply(embed=embed)
 
     @commands.command(
         name="penis", aliases=["dih"], description="Find out how large your penis is."
     )
     async def size(self, ctx: Context, member: discord.Member = None):
+        """Let the AI size them from their recent chat in this channel."""
         member = member or ctx.author
+        async with ctx.typing():
+            size = await self.judge_meter("dih", member, ctx.channel, low=0, high=20)
+        if size is None:
+            await Embeds.error(
+                ctx,
+                "The AI couldn't judge that right now. Try again in a moment.",
+                title="Error!",
+                reply=True,
+            )
+            return
 
-        if member.id in [1479952126967812187, 881692219260665867]:
-            size = random.randrange(start=0, stop=3)
-        else:
-            size = random.randrange(start=0, stop=21)
-
-        if size == 0:
-            penis = "No penis detected"
-        else:
-            penis = f"8{'=' * size}D"
+        penis = "No penis detected" if size == 0 else f"8{'=' * size}D"
         embed = discord.Embed(description=f"{penis}")
         embed.set_author(
             name=f"{member.display_name}'s Penis Size",

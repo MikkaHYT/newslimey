@@ -8,6 +8,8 @@ import re
 import textwrap
 import logging
 import asyncio
+import shutil
+import tempfile
 import time
 import statistics
 import psutil
@@ -716,11 +718,380 @@ class Owner(commands.Cog, name="Owner"):
             description=(
                 f"Created **{result['created']}** new items, "
                 f"repriced **{result['repriced']}** onto the catalog figure, "
-                f"skipped **{result['skipped']}** existing items."
+                f"synced **{result.get('synced', 0)}** onto their catalog "
+                f"effects, skipped **{result['skipped']}** existing items."
             ),
             color=discord.Color.green(),
         )
         await ctx.send(embed=embed)
+
+    @commands.command(name="importecon", aliases=["econimport"], hidden=True)
+    @commands.is_owner()
+    async def importecon(
+        self, ctx: Context, guild_id: int, source_scope: int | None = None
+    ) -> None:
+        """Replace one server's own economy with the economy in an attached .db.
+
+        Usage: `!importecon <server id> [source server id]`, with the database
+        file attached to the message. Only the server's own economy is written
+        to; the shared bot-wide economy is left untouched.
+        """
+        from utils.core import econ_import
+
+        guild = self.bot.get_guild(guild_id)
+        if guild is None:
+            return await ctx.reply(
+                f"🚫 I'm not in a server with the ID `{guild_id}`.",
+                mention_author=False,
+            )
+
+        attachment = next(
+            (
+                item
+                for item in ctx.message.attachments
+                if item.filename.lower().endswith((".db", ".sqlite", ".sqlite3"))
+            ),
+            None,
+        )
+        if attachment is None:
+            return await ctx.reply(
+                "🚫 Attach the `.db` file to the same message, e.g. "
+                f"`!importecon {guild_id}` with the database attached.",
+                mention_author=False,
+            )
+
+        vault_attachment = next(
+            (
+                item
+                for item in ctx.message.attachments
+                if item.filename.lower().endswith(".json")
+            ),
+            None,
+        )
+
+        workdir = tempfile.mkdtemp(prefix="importecon-")
+        path = os.path.join(workdir, "economy.db")
+        vault_path = os.path.join(workdir, "vault.json")
+        try:
+            try:
+                await attachment.save(path)
+                preview = await asyncio.to_thread(
+                    econ_import.inspect_export, path, source_scope
+                )
+                vault_preview = None
+                if vault_attachment is not None:
+                    await vault_attachment.save(vault_path)
+                    vault_preview = await asyncio.to_thread(
+                        econ_import.inspect_vault, vault_path, preview.source_scope
+                    )
+            except econ_import.EconImportError as exc:
+                return await ctx.reply(f"🚫 {exc}", mention_author=False)
+            except discord.HTTPException:
+                return await ctx.reply(
+                    "🚫 I couldn't download that attachment.", mention_author=False
+                )
+
+            counts = preview.counts
+            embed = discord.Embed(
+                title="Import economy",
+                description=(
+                    f"Copy **{guild.name}**'s economy (`{guild_id}`) from the "
+                    f"attached file.\n\n"
+                    f"Its current economy is **deleted and replaced**; the "
+                    "shared bot-wide economy is not touched."
+                ),
+                color=discord.Color.orange(),
+            )
+            embed.add_field(
+                name="Source",
+                value=(
+                    f"Format: **{preview.format}**\n"
+                    f"Economy: scope `{preview.source_scope}`"
+                ),
+                inline=True,
+            )
+            embed.add_field(
+                name="Money",
+                value=(
+                    f"Wallets: **{counts.get('wallets', 0):,}**\n"
+                    f"Wallet: **{_human_number(preview.wallet_total)}**\n"
+                    f"Bank: **{_human_number(preview.bank_total)}**\n"
+                    f"Treasury: **{_human_number(preview.treasury or 0)}**"
+                ),
+                inline=True,
+            )
+            embed.add_field(
+                name="More",
+                value=(
+                    f"Inventory: **{counts.get('items', 0):,}**\n"
+                    f"Transactions: **{counts.get('transactions', 0):,}**\n"
+                    f"Charity: **{_human_number(preview.charity_balance)}**"
+                ),
+                inline=True,
+            )
+            if vault_preview is not None:
+                embed.add_field(
+                    name="Vault",
+                    value=(
+                        f"Collections: **{vault_preview.users:,}**\n"
+                        f"Cards: **{vault_preview.cards:,}**"
+                    ),
+                    inline=True,
+                )
+            embed.set_footer(text="✅ to import · ✖️ to cancel · expires in 45 seconds")
+
+            view = ResetConfirm(ctx.author.id, timeout=45)
+            view.message = await ctx.reply(embed=embed, view=view, mention_author=False)
+            await view.wait()
+            if view.value is not True:
+                view.disable()
+                try:
+                    await view.message.edit(
+                        content=(
+                            "Import timed out."
+                            if view.value is None
+                            else "Import cancelled."
+                        ),
+                        embed=None,
+                        view=view,
+                    )
+                except discord.HTTPException:
+                    pass
+                return
+
+            view.disable()
+            try:
+                await view.message.edit(view=view)
+            except discord.HTTPException:
+                pass
+
+            status = await ctx.reply("⏳ Importing the economy…", mention_author=False)
+            try:
+                result = await econ_import.import_export(
+                    self.bot, guild_id, path, source_scope
+                )
+            except Exception as exc:  # noqa: BLE001 - report the actual failure
+                logger.exception("Economy import into %s failed", guild_id)
+                return await status.edit(
+                    content=f"🚫 Import failed: `{exc}`", embed=None
+                )
+
+            vault_result = None
+            vault_error = None
+            if vault_preview is not None:
+                try:
+                    vault_result = await econ_import.import_vault(
+                        self.bot, guild_id, vault_path, result["source_scope"]
+                    )
+                except Exception as exc:  # noqa: BLE001 - report the actual failure
+                    logger.exception("Vault import into %s failed", guild_id)
+                    vault_error = str(exc)
+
+            summary = discord.Embed(
+                title="✅ Economy imported",
+                description=(
+                    f"**{guild.name}** now runs its own economy, imported from "
+                    f"scope `{result.get('source_scope')}`.\n"
+                    "The bot-wide economy was not modified."
+                ),
+                color=discord.Color.green(),
+            )
+            summary.add_field(
+                name="Imported",
+                value=(
+                    f"Wallets: **{result['wallets']:,}**\n"
+                    f"Inventory: **{result['items']:,}**\n"
+                    f"Transactions: **{result['transactions']:,}**"
+                ),
+                inline=True,
+            )
+            summary.add_field(
+                name="Balances",
+                value=(
+                    f"Charity: **{_human_number(result['charity'])}**\n"
+                    f"Treasury: **{_human_number(result['treasury'] or 0)}**"
+                ),
+                inline=True,
+            )
+            if vault_result is not None:
+                summary.add_field(
+                    name="Vault",
+                    value=(
+                        f"Collections: **{vault_result['users']:,}**\n"
+                        f"Cards: **{vault_result['cards']:,}**"
+                    ),
+                    inline=True,
+                )
+            elif vault_error is not None:
+                summary.add_field(
+                    name="Vault",
+                    value=f"⚠️ Not imported: {vault_error}",
+                    inline=False,
+                )
+            if result.get("skipped"):
+                summary.set_footer(
+                    text=(
+                        f"{result['skipped']:,} row(s) skipped: their user hash "
+                        "couldn't be matched to a Discord ID."
+                    )
+                )
+            await status.edit(content=None, embed=summary)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+    @commands.command(name="importvault", aliases=["vaultimport"], hidden=True)
+    @commands.is_owner()
+    async def importvault(
+        self, ctx: Context, guild_id: int, source_scope: int | None = None
+    ) -> None:
+        """Replace one server's vault collections from an attached vault JSON.
+
+        Usage: `!importvault <server id> [source server id]`, with the vault
+        data file (`vault_data.json`) attached. Only that server's collections
+        and market entry are written; every other scope, the shared economy,
+        the catalog and leaked-song flags are left alone.
+        """
+        from utils.core import econ_import
+        from utils.core.economy_scope import guild_economy_enabled
+
+        guild = self.bot.get_guild(guild_id)
+        if guild is None:
+            return await ctx.reply(
+                f"🚫 I'm not in a server with the ID `{guild_id}`.",
+                mention_author=False,
+            )
+
+        attachment = next(
+            (
+                item
+                for item in ctx.message.attachments
+                if item.filename.lower().endswith(".json")
+            ),
+            None,
+        )
+        if attachment is None:
+            return await ctx.reply(
+                "🚫 Attach the vault data file to the same message, e.g. "
+                f"`!importvault {guild_id}` with `vault_data.json` attached.",
+                mention_author=False,
+            )
+
+        workdir = tempfile.mkdtemp(prefix="importvault-")
+        path = os.path.join(workdir, "vault.json")
+        try:
+            try:
+                await attachment.save(path)
+                preview = await asyncio.to_thread(
+                    econ_import.inspect_vault, path, source_scope
+                )
+            except econ_import.EconImportError as exc:
+                return await ctx.reply(f"🚫 {exc}", mention_author=False)
+            except discord.HTTPException:
+                return await ctx.reply(
+                    "🚫 I couldn't download that attachment.", mention_author=False
+                )
+
+            embed = discord.Embed(
+                title="Import vault collections",
+                description=(
+                    f"Copy the vault collections for **{guild.name}** "
+                    f"(`{guild_id}`) from the attached file.\n\n"
+                    "Its current vault collections are **deleted and "
+                    "replaced**; every other server and the shared economy "
+                    "are not touched."
+                ),
+                color=discord.Color.orange(),
+            )
+            embed.add_field(
+                name="Source",
+                value=f"Economy: scope `{preview.source_scope}`",
+                inline=True,
+            )
+            embed.add_field(
+                name="Collections",
+                value=f"Members: **{preview.users:,}**\nCards: **{preview.cards:,}**",
+                inline=True,
+            )
+            embed.add_field(
+                name="Market",
+                value="Copied from the source" if preview.has_market else "Kept as it is",
+                inline=True,
+            )
+            embed.set_footer(text="✅ to import · ✖️ to cancel · expires in 45 seconds")
+
+            view = ResetConfirm(ctx.author.id, timeout=45)
+            view.message = await ctx.reply(embed=embed, view=view, mention_author=False)
+            await view.wait()
+            if view.value is not True:
+                view.disable()
+                try:
+                    await view.message.edit(
+                        content=(
+                            "Import timed out."
+                            if view.value is None
+                            else "Import cancelled."
+                        ),
+                        embed=None,
+                        view=view,
+                    )
+                except discord.HTTPException:
+                    pass
+                return
+
+            view.disable()
+            try:
+                await view.message.edit(view=view)
+            except discord.HTTPException:
+                pass
+
+            status = await ctx.reply(
+                "⏳ Importing the vault collections…", mention_author=False
+            )
+            try:
+                result = await econ_import.import_vault(
+                    self.bot, guild_id, path, preview.source_scope
+                )
+            except Exception as exc:  # noqa: BLE001 - report the actual failure
+                logger.exception("Vault import into %s failed", guild_id)
+                return await status.edit(
+                    content=f"🚫 Vault import failed: `{exc}`", embed=None
+                )
+
+            summary = discord.Embed(
+                title="✅ Vault collections imported",
+                description=(
+                    f"**{guild.name}** now has the vault collections from "
+                    f"scope `{result.get('source_scope')}`.\n"
+                    "No other economy or vault scope was modified."
+                ),
+                color=discord.Color.green(),
+            )
+            summary.add_field(
+                name="Imported",
+                value=(
+                    f"Members: **{result['users']:,}**\n"
+                    f"Cards: **{result['cards']:,}**"
+                ),
+                inline=True,
+            )
+            summary.add_field(
+                name="Market",
+                value="Copied" if result.get("market") else "Kept",
+                inline=True,
+            )
+            if not guild_economy_enabled(self.bot, guild_id):
+                summary.add_field(
+                    name="Heads up",
+                    value=(
+                        "This server is still on the shared economy, so these "
+                        "collections won't be used until you run "
+                        "`!guildeconomy on`."
+                    ),
+                    inline=False,
+                )
+            await status.edit(content=None, embed=summary)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
 
     @shopadmin.command(name="create", hidden=True)
     @commands.is_owner()
@@ -5364,25 +5735,26 @@ class Owner(commands.Cog, name="Owner"):
             )
             return
 
-        # Create inventory item(s) for the user
-        for _ in range(quantity):
-            await self.bot.database.add_item_to_inventory(
-                user_id=member.id,
-                name=shop_item.name,
-                description=shop_item.description,
-                quantity=1,
-                item_type=shop_item.item_type,
-                category=shop_item.category,
-                rarity=shop_item.rarity,
-                effect=shop_item.effect,
-                effect_value=shop_item.effect_value,
-                effect_duration=shop_item.effect_duration,
-                cooldown_seconds=shop_item.cooldown_seconds,
-                targetable=shop_item.targetable,
-                daily_limit=shop_item.daily_limit,
-                global_daily_limit=shop_item.global_daily_limit,
-                tradable=shop_item.tradable,
-            )
+        # One stacked row, not one row per copy: a large ``quantity`` used to
+        # insert a row per unit, which is how the items table grew to 43M rows
+        # and 12 GB. ``create_user_item`` already stores a quantity.
+        await self.bot.database.add_item_to_inventory(
+            user_id=member.id,
+            name=shop_item.name,
+            description=shop_item.description,
+            quantity=quantity,
+            item_type=shop_item.item_type,
+            category=shop_item.category,
+            rarity=shop_item.rarity,
+            effect=shop_item.effect,
+            effect_value=shop_item.effect_value,
+            effect_duration=shop_item.effect_duration,
+            cooldown_seconds=shop_item.cooldown_seconds,
+            targetable=shop_item.targetable,
+            daily_limit=shop_item.daily_limit,
+            global_daily_limit=shop_item.global_daily_limit,
+            tradable=shop_item.tradable,
+        )
 
         embed = discord.Embed(
             title="Give Item",

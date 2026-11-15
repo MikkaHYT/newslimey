@@ -19,6 +19,8 @@ import inspect
 import json
 import logging
 import os
+import random
+import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -26,12 +28,25 @@ from typing import Any, Callable, Optional
 
 import aiohttp
 import discord
-from discord.ext import commands, tasks
+from discord.ext import commands
+
+try:  # yt-dlp is a declared dependency, but keep the cog loadable without it.
+    import yt_dlp
+except Exception:  # pragma: no cover - yt-dlp missing
+    yt_dlp = None
 
 from config import EMBED_COLOR, PREFIX
+from cogs.snipmp3 import (
+    SNIPPET_DURATION,
+    get_audio_duration_ffprobe,
+    render_snippet_video,
+    shrink_video_to_fit,
+    upload_limit,
+)
 
 from utils.core import charts
 from utils.core import lastfm_data as store
+
 
 logger = logging.getLogger("discord.client")
 
@@ -76,10 +91,11 @@ LINKED_ACCOUNTS_TTL = 120
 # before asking the gateway to re-send a member's presence again (seconds).
 PRESENCE_REFRESH_COOLDOWN = 20
 
-#: Scrobble polling: how often it runs, how much recent history it pulls per
-#: member, and how many members one cycle touches (the Last.fm API is rate
-#: limited, so a big bot is served over several cycles rather than one burst).
-SCROBBLE_POLL_MINUTES = 5
+#: Scrobble collection is on demand: a Last.fm command tops up the caller's
+#: history, no more often than this, instead of a background sweep of every
+#: linked account. These bound how much history one refresh pulls and how many
+#: members a manual full sweep touches (the Last.fm API is rate limited).
+SCROBBLE_REFRESH_SECONDS = 120
 SCROBBLE_BACKFILL = 50
 SCROBBLE_USER_LIMIT = 60
 
@@ -384,6 +400,95 @@ def join_stats(*pairs: tuple[str, Any]) -> str:
     )
 
 
+#: Search backends for `lf snip`, in order: plain YouTube has the widest
+#: catalogue and SoundCloud has the underground material YouTube lacks. There
+#: is no `ytmsearch1` here: the yt-dlp we run has no Music search key, and it
+#: fails with `Unsupported url scheme: "ytmsearch1"` instead of searching.
+SNIP_SOURCES: tuple[str, ...] = ("ytsearch1", "scsearch1")
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def snip_cookies_path() -> Optional[str]:
+    """The Netscape cookie file yt-dlp should send, or ``None``.
+
+    ``YTDLP_COOKIES`` is the same setting `!repost` uses. It is read here
+    rather than at import time because ``.env`` is only loaded once the bot
+    starts, and the project-local ``cookies.txt`` is the fallback.
+    """
+    for candidate in (
+        os.getenv("YTDLP_COOKIES", "").strip(),
+        str(PROJECT_ROOT / "cookies.txt"),
+    ):
+        if candidate and os.path.exists(candidate):
+            return candidate
+    return None
+
+
+def download_snip_audio_sync(
+    query: str, directory: str, sources: tuple[str, ...] = SNIP_SOURCES
+) -> Optional[str]:
+    """Download ``query`` as an mp3, trying each search backend in turn.
+
+    Blocking: yt-dlp does its own I/O and ffmpeg extraction, so callers run
+    this through :func:`asyncio.to_thread`. Returns the file that landed, or
+    ``None`` when every backend came back empty (DRM, no match, bot check).
+    """
+    if yt_dlp is None:
+        logger.warning("[LASTFM] yt-dlp is not installed; `lf snip` cannot download audio.")
+        return None
+
+    cookies_path = snip_cookies_path()
+    if not cookies_path:
+        logger.info("[LASTFM] No yt-dlp cookie file; YouTube may gate the download")
+
+    for index, source in enumerate(sources):
+        attempt_dir = os.path.join(directory, f"try{index}")
+        os.makedirs(attempt_dir, exist_ok=True)
+        options: dict[str, Any] = {
+            "format": "bestaudio/best",
+            "outtmpl": os.path.join(attempt_dir, "audio.%(ext)s"),
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+            "noprogress": True,
+            "default_search": source,
+            "socket_timeout": 30,
+            "retries": 3,
+            "nocheckcertificate": True,
+            "postprocessors": [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "192",
+                }
+            ],
+        }
+        if cookies_path:
+            options["cookiefile"] = cookies_path
+        try:
+            with yt_dlp.YoutubeDL(options) as ydl:
+                info = ydl.extract_info(f"{source}:{query}", download=True)
+                targets = [info, *((info or {}).get("entries") or [])]
+                for entry in targets:
+                    if not entry:
+                        continue
+                    for downloaded in entry.get("requested_downloads") or []:
+                        path = downloaded.get("filepath")
+                        if path and os.path.exists(path):
+                            return path
+        except Exception as error:
+            # A DRM track or a backend that is gated is routine; the next one
+            # gets a turn rather than failing the whole command.
+            logger.info("[LASTFM] yt-dlp %s could not grab %r: %s", source, query, error)
+            continue
+
+        for name in sorted(os.listdir(attempt_dir)):
+            if name.endswith(".mp3"):
+                return os.path.join(attempt_dir, name)
+    return None
+
+
 # ============================================================
 # UI COMPONENTS
 # ============================================================
@@ -673,6 +778,13 @@ class LastFM(commands.Cog):
         self._auth_tokens: dict[int, str] = {}
         #: Last.fm profile country per member, cached between cycles.
         self._countries: dict[int, str] = {}
+        #: When each member's scrobbles were last refreshed on demand, and who
+        #: is being refreshed right now (so concurrent commands share a poll).
+        self._scrobbles_refreshed: dict[int, float] = {}
+        self._scrobbles_inflight: set[int] = set()
+        #: Members with an `lf snip` render in flight - ffmpeg is not something
+        #: to stack up for the same person.
+        self._snips_busy: set[int] = set()
         #: Set once the commands have been added to the main bot's `lf` group.
         self._attached: Optional[commands.Group] = None
         self._attach_task: Optional[asyncio.Task] = None
@@ -686,8 +798,10 @@ class LastFM(commands.Cog):
                 "Accept": "application/json",
             }
         )
-        if not self.scrobble_poller.is_running():
-            self.scrobble_poller.start()
+        # Scrobbles are collected on demand (see ``cog_before_invoke``), not by
+        # a background loop: sweeping every linked account every five minutes
+        # was the bot's heaviest recurring job and hammered the database even
+        # when nobody was using Last.fm.
         # The `lf` group belongs to cogs.music, which may or may not have been
         # loaded before this cog, so fall back to waiting for it to appear.
         if not self.attach_commands():
@@ -697,8 +811,6 @@ class LastFM(commands.Cog):
         if self._attach_task is not None and not self._attach_task.done():
             self._attach_task.cancel()
         self.detach_commands()
-        if self.scrobble_poller.is_running():
-            self.scrobble_poller.cancel()
         if self.session and not self.session.closed:
             await self.session.close()
 
@@ -1288,6 +1400,178 @@ class LastFM(commands.Cog):
         except Exception as exc:
             logger.warning(f"[LASTFM] Recent error: {exc}")
             await ctx.send(view=self.error_view("Couldn't load recent tracks."))
+
+    @lf_sub(name="snip")
+    async def lf_snip(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
+        """Snip 30 seconds of your current Last.fm track into an mp4.
+
+        The clip is cut from the track you are scrobbling right now (or the
+        last one you scrobbled if nothing is playing), with its Last.fm
+        artwork behind the audio, and posted with the now-playing card.
+        """
+        target, username = await self._account(ctx, member)
+        if not username:
+            return
+        if ctx.author.id in self._snips_busy:
+            await ctx.send(
+                view=self.error_view("Your last snip is still rendering - give it a moment.")
+            )
+            return
+
+        self._snips_busy.add(ctx.author.id)
+        status: Optional[discord.Message] = None
+        title = ""
+        try:
+            status = await ctx.send(
+                view=LastFMView(
+                    title="Last.fm Snip",
+                    sections=[f"🔎 Reading **{username}**'s latest scrobble..."],
+                )
+            )
+
+            data = await self.api("user.getRecentTracks", user=username, limit=1)
+            entries = data.get("recenttracks", {}).get("track", [])
+            if isinstance(entries, dict):
+                entries = [entries]
+            if not entries:
+                raise RuntimeError("that account has no recent tracks")
+
+            entry = entries[0]
+            title = text(entry.get("name"))
+            artist_data = entry.get("artist", {})
+            artist = text(
+                artist_data.get("#text") or artist_data.get("name")
+                if isinstance(artist_data, dict)
+                else artist_data
+            )
+            album_data = entry.get("album", {})
+            album = text(album_data.get("#text")) if isinstance(album_data, dict) else text(album_data)
+            track_url = text(entry.get("url"))
+            artwork = image_from_list(entry.get("image"))
+            now = text(entry.get("@attr", {}).get("nowplaying")).lower() == "true"
+            if not title:
+                raise RuntimeError("that scrobble has no track name")
+
+            await status.edit(
+                view=LastFMView(
+                    title="Last.fm Snip",
+                    sections=[
+                        f"⬇️ Downloading **{shorten(title, 70)}**"
+                        + (f" by **{shorten(artist, 50)}**" if artist else "")
+                        + "..."
+                    ],
+                )
+            )
+
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                audio_path = await asyncio.to_thread(
+                    download_snip_audio_sync,
+                    f"{artist} {title}".strip(),
+                    tmp_dir,
+                )
+                if audio_path is None:
+                    raise RuntimeError("yt-dlp could not find a downloadable copy")
+
+                duration = await get_audio_duration_ffprobe(audio_path)
+                start = (
+                    random.randint(0, int(duration) - SNIPPET_DURATION)
+                    if duration > SNIPPET_DURATION
+                    else 0
+                )
+
+                cover_path: Optional[str] = None
+                if artwork:
+                    cover_path = os.path.join(tmp_dir, "cover.jpg")
+                    try:
+                        if not self.session or self.session.closed:
+                            self.session = aiohttp.ClientSession()
+                        async with self.session.get(
+                            artwork, timeout=aiohttp.ClientTimeout(total=20)
+                        ) as response:
+                            if response.status == 200:
+                                with open(cover_path, "wb") as handle:
+                                    handle.write(await response.read())
+                            else:
+                                cover_path = None
+                    except Exception:
+                        logger.info("[LASTFM] Could not fetch snip artwork", exc_info=True)
+                        cover_path = None
+
+                await status.edit(
+                    view=LastFMView(
+                        title="Last.fm Snip",
+                        sections=[f"🎬 Cutting a {SNIPPET_DURATION} second mp4..."],
+                    )
+                )
+
+                output_path = os.path.join(tmp_dir, "lf_snip.mp4")
+                await render_snippet_video(
+                    audio_path=audio_path,
+                    cover_path=cover_path,
+                    start_offset=start,
+                    output_path=output_path,
+                )
+
+                # Boosted servers accept 25-100 MB, so only a plain server's
+                # 10 MB ceiling forces a second, smaller encode.
+                limit = upload_limit(ctx.guild)
+                size = os.path.getsize(output_path)
+                if size > limit:
+                    await status.edit(
+                        view=LastFMView(
+                            title="Last.fm Snip",
+                            sections=[
+                                f"🗜️ {size / (1024 * 1024):.1f} MB is over Discord's "
+                                f"{limit / (1024 * 1024):.0f} MB limit here - compressing..."
+                            ],
+                        )
+                    )
+                    await shrink_video_to_fit(output_path, limit)
+
+                lines = [
+                    f"**{target.display_name}**",
+                    "**▶ Now playing**" if now else "**Last scrobbled**",
+                    (
+                        f"[{shorten(title, 80)}]({track_url})"
+                        if track_url
+                        else f"**{shorten(title, 80)}**"
+                    )
+                    + (f" - {shorten(artist, 60)}" if artist else ""),
+                ]
+                if album:
+                    lines.append(f"**Album:** {md_escape(shorten(album, 70))}")
+
+                card = LastFMView(
+                    title="Now Playing",
+                    sections=["\n".join(lines)],
+                    thumbnail=artwork,
+                    media="attachment://lf_snip.mp4",
+                    footer=f"{SNIPPET_DURATION} second snip · randomly cut",
+                )
+
+                await ctx.send(
+                    view=card,
+                    file=discord.File(output_path, filename="lf_snip.mp4"),
+                )
+
+            try:
+                await status.delete()
+            except discord.HTTPException:
+                pass
+            logger.info("[LASTFM] Sent an lf snip of %r for %s", title, ctx.author.id)
+        except Exception as error:
+            logger.warning("[LASTFM] lf snip failed for %s: %s", ctx.author.id, error)
+            if status is not None:
+                try:
+                    await status.edit(
+                        view=self.error_view(
+                            f"Couldn't snip that track: {shorten(str(error), 120)}"
+                        )
+                    )
+                except discord.HTTPException:
+                    pass
+        finally:
+            self._snips_busy.discard(ctx.author.id)
 
     @lf_sub(name="profile")
     async def lf_profile(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
@@ -2612,58 +2896,104 @@ class LastFM(commands.Cog):
     # SCROBBLE COLLECTION
     # ========================================================
 
-    @tasks.loop(minutes=SCROBBLE_POLL_MINUTES)
-    async def scrobble_poller(self) -> None:
-        await self.poll_scrobbles()
+    async def cog_before_invoke(self, ctx: commands.Context) -> None:
+        """Top up the caller's scrobbles when a Last.fm command needs them."""
+        try:
+            await asyncio.wait_for(
+                self.refresh_scrobbles_for(ctx.author.id), timeout=8.0
+            )
+        except asyncio.TimeoutError:
+            # A slow Last.fm response must not hold the command itself hostage;
+            # the next command after the cooldown will try again.
+            logger.warning(
+                "[LASTFM] Scrobble refresh timed out for %s", ctx.author.id
+            )
 
-    @scrobble_poller.before_loop
-    async def before_scrobble_poller(self) -> None:
-        await self.bot.wait_until_ready()
+    async def refresh_scrobbles_for(self, user_id: int) -> None:
+        """Pull one member's new scrobbles, at most once per cooldown.
+
+        This replaces the old background sweep. A command is the point where
+        stored history is actually needed, so the member who ran it gets a
+        refresh; the per-member timestamp keeps a burst of commands to a single
+        Last.fm request, and the in-flight set makes simultaneous commands
+        share one request between them.
+        """
+        try:
+            key = int(user_id)
+        except (TypeError, ValueError):
+            return
+        now = time.monotonic()
+        if now - self._scrobbles_refreshed.get(key, 0.0) < SCROBBLE_REFRESH_SECONDS:
+            return
+        if key in self._scrobbles_inflight:
+            return
+        self._scrobbles_refreshed[key] = now
+        self._scrobbles_inflight.add(key)
+        try:
+            username = await self.username_for(key)
+            if not username:
+                return
+            stored = await self._poll_account(key, username)
+            if stored:
+                logger.info(
+                    f"[LASTFM] Recorded {stored} new scrobble(s) for {username}"
+                )
+        except Exception as exc:
+            logger.warning(f"[LASTFM] Scrobble refresh failed for {user_id}: {exc}")
+        finally:
+            self._scrobbles_inflight.discard(key)
+
+    async def _poll_account(self, user_id: int, username: str) -> int:
+        """Store everything new for one account. Returns the number of rows."""
+        since = await store.latest_played_at(self.bot.db, user_id)
+        params: dict[str, Any] = {"user": username, "limit": SCROBBLE_BACKFILL}
+        if since:
+            params["from"] = since + 1
+        data = await self.api("user.getRecentTracks", **params)
+        entries = data.get("recenttracks", {}).get("track", [])
+        if isinstance(entries, dict):
+            entries = [entries]
+
+        rows: list[tuple[Any, ...]] = []
+        for entry in entries:
+            if text(entry.get("@attr", {}).get("nowplaying")).lower() == "true":
+                continue
+            date = entry.get("date", {})
+            uts = date.get("uts") if isinstance(date, dict) else None
+            if not uts:
+                continue
+            artist_data = entry.get("artist", {})
+            artist = text(
+                artist_data.get("#text") or artist_data.get("name")
+                if isinstance(artist_data, dict)
+                else artist_data
+            )
+            name = text(entry.get("name"))
+            if not artist or not name:
+                continue
+            album_data = entry.get("album", {})
+            album = (
+                text(album_data.get("#text")) if isinstance(album_data, dict) else ""
+            )
+            rows.append(
+                (user_id, int(uts), artist, name, album, store.SOURCE_LASTFM)
+            )
+        return await store.record_many(self.bot.db, rows)
 
     async def poll_scrobbles(self) -> None:
         """Pull new scrobbles for every linked account into the local store.
 
-        Each member is asked for everything since their newest stored row, so
-        repeat cycles are cheap and nothing is missed across a restart. The
-        cycle is deliberately serial with a small pause: the Last.fm API rate
-        limits bursts, and a missed cycle simply catches up on the next one.
+        No timer calls this any more: it is the manual full sweep for when the
+        store needs rebuilding. Each member is asked for everything since their
+        newest stored row, so repeat runs are cheap. The sweep is deliberately
+        serial with a small pause because the Last.fm API rate limits bursts.
         """
         accounts = (await self.linked_accounts())[:SCROBBLE_USER_LIMIT]
 
         stored = 0
         for user_id, username in accounts:
             try:
-                since = await store.latest_played_at(self.bot.db, user_id)
-                params: dict[str, Any] = {"user": username, "limit": SCROBBLE_BACKFILL}
-                if since:
-                    params["from"] = since + 1
-                data = await self.api("user.getRecentTracks", **params)
-                entries = data.get("recenttracks", {}).get("track", [])
-                if isinstance(entries, dict):
-                    entries = [entries]
-
-                rows: list[tuple[Any, ...]] = []
-                for entry in entries:
-                    if text(entry.get("@attr", {}).get("nowplaying")).lower() == "true":
-                        continue
-                    date = entry.get("date", {})
-                    uts = date.get("uts") if isinstance(date, dict) else None
-                    if not uts:
-                        continue
-                    artist_data = entry.get("artist", {})
-                    artist = text(
-                        artist_data.get("#text") or artist_data.get("name")
-                        if isinstance(artist_data, dict)
-                        else artist_data
-                    )
-                    name = text(entry.get("name"))
-                    if not artist or not name:
-                        continue
-                    album_data = entry.get("album", {})
-                    album = text(album_data.get("#text")) if isinstance(album_data, dict) else ""
-                    rows.append((user_id, int(uts), artist, name, album, store.SOURCE_LASTFM))
-
-                stored += await store.record_many(self.bot.db, rows)
+                stored += await self._poll_account(user_id, username)
             except Exception as exc:
                 logger.warning(f"[LASTFM] Scrobble poll failed for {username}: {exc}")
             await asyncio.sleep(0.3)
@@ -2835,7 +3165,7 @@ class LastFM(commands.Cog):
         if not ranked:
             return await ctx.send(
                 view=self.error_view(
-                    "No track crowns recorded yet - the poller needs a few cycles to fill the store."
+                    "No track crowns recorded yet - scrobbles build up as members use Last.fm commands."
                 )
             )
 

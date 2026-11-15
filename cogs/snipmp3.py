@@ -38,9 +38,33 @@ logger = logging.getLogger("slimey.snipmp3")
 #: Seconds of the song that end up in the clip.
 SNIPPET_DURATION = 30
 
+
+def upload_limit(guild) -> int:
+    """The largest file ``guild`` accepts, or Discord's plain ceiling for DMs.
+
+    Boost tiers raise the limit (25/50/100 MB), so a clip only has to be
+    shrunk on servers that have no boosts at all.
+    """
+    return getattr(guild, "filesize_limit", None) or DEFAULT_FILE_SIZE_LIMIT_BYTES
+
 #: What ``!snipmp3`` accepts as the track to cut, and as an optional background.
 AUDIO_EXTS = frozenset({".mp3", ".m4a", ".wav", ".flac", ".ogg", ".opus", ".aac"})
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
+
+
+def _is_looping_cover(path: str) -> bool:
+    """True for GIF artwork, the one animation ffmpeg can loop as an input.
+
+    Animated WebP would need ``-stream_loop`` on a demuxer that does not
+    support it (it errors out instead of looping), so those fall back to a
+    still frame. The extension is ignored: artwork CDNs happily serve GIF
+    bytes under a ``.jpg`` URL.
+    """
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(6) in (b"GIF87a", b"GIF89a")
+    except OSError:
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -129,69 +153,125 @@ async def render_snippet_video(
 
     The image is looped for the length of the clip and scaled to a square with
     black bars rather than cropped, so nothing of the cover is ever cut off.
+    Animated GIF artwork keeps moving for the whole clip; everything else is
+    held as a still frame.
     """
     has_cover = bool(cover_path) and os.path.exists(cover_path) and os.path.getsize(cover_path) > 500
-    if has_cover:
-        cmd = [
-            "ffmpeg", "-y",
-            "-ss", str(start_offset),
-            "-t", str(SNIPPET_DURATION),
-            "-i", audio_path,
-            "-loop", "1",
-            "-i", cover_path,
-            "-c:v", "libx264",
-            "-tune", "stillimage",
-            "-preset", "ultrafast",
-            "-c:a", "aac",
-            "-b:a", "192k",
-            "-pix_fmt", "yuv420p",
-            "-vf", (
-                "scale=720:720:force_original_aspect_ratio=decrease:force_divisible_by=2,"
-                "pad=720:720:(ow-iw)/2:(oh-ih)/2:color=black"
-            ),
-            "-r", "30",
-            "-t", str(SNIPPET_DURATION),
-            "-shortest",
-            "-movflags", "+faststart",
-            output_path,
-        ]
-    else:
-        # No artwork: a plain dark square keeps the clip playable anyway.
-        cmd = [
-            "ffmpeg", "-y",
-            "-ss", str(start_offset),
-            "-t", str(SNIPPET_DURATION),
-            "-i", audio_path,
-            "-f", "lavfi",
-            "-i", "color=c=0x14121d:s=720x720:r=30",
-            "-c:v", "libx264",
-            "-preset", "ultrafast",
-            "-c:a", "aac",
-            "-b:a", "192k",
-            "-pix_fmt", "yuv420p",
-            "-r", "30",
-            "-t", str(SNIPPET_DURATION),
-            "-shortest",
-            "-movflags", "+faststart",
-            output_path,
-        ]
-
-    proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-    )
-    try:
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=180.0)
-    except asyncio.TimeoutError:
-        proc.kill()
-        raise TimeoutError("ffmpeg timed out while encoding the snippet") from None
-
-    if proc.returncode != 0:
-        logger.error(
-            "ffmpeg exited with code %d: %s",
-            proc.returncode,
-            stderr.decode(errors="replace"),
+    looping_cover = has_cover and _is_looping_cover(cover_path)
+    normalized_cover: str | None = None
+    if has_cover and not looping_cover:
+        # Covers arrive as whatever the source served under the filename: an
+        # animated GIF, an AVIF, a WebP. Their demuxers have no `-loop`, which
+        # ffmpeg rejects outright ("Option loop not found"), so decode a single
+        # frame to PNG first and loop that instead.
+        handle, normalized_cover = tempfile.mkstemp(
+            prefix="snippet-cover-",
+            suffix=".png",
+            dir=os.path.dirname(output_path) or None,
         )
-        raise RuntimeError("ffmpeg failed to encode the snippet")
+        os.close(handle)
+        decoder = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-v", "error",
+            "-i", cover_path,
+            "-frames:v", "1",
+            normalized_cover,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            _, decode_error = await asyncio.wait_for(decoder.communicate(), timeout=30.0)
+        except asyncio.TimeoutError:
+            decoder.kill()
+            await decoder.wait()
+            decode_error = b"timed out"
+
+        if (
+            decoder.returncode != 0
+            or not os.path.exists(normalized_cover)
+            or os.path.getsize(normalized_cover) < 500
+        ):
+            logger.warning(
+                "Could not decode the snippet cover (%s); using a plain square",
+                decode_error.decode(errors="replace")[:300],
+            )
+            if os.path.exists(normalized_cover):
+                os.remove(normalized_cover)
+            normalized_cover = None
+            has_cover = False
+        else:
+            cover_path = normalized_cover
+
+    try:
+        if has_cover:
+            # A GIF loops for as long as the clip needs; a still image is held
+            # on screen with image2's own loop.
+            cover_input = (
+                ["-stream_loop", "-1", "-i", cover_path]
+                if looping_cover
+                else ["-loop", "1", "-i", cover_path]
+            )
+            cmd = [
+                "ffmpeg", "-y",
+                "-ss", str(start_offset),
+                "-t", str(SNIPPET_DURATION),
+                "-i", audio_path,
+                *cover_input,
+                "-c:v", "libx264",
+                "-tune", "stillimage",
+                "-preset", "ultrafast",
+                "-c:a", "aac",
+                "-b:a", "192k",
+                "-pix_fmt", "yuv420p",
+                "-vf", (
+                    "scale=720:720:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+                    "pad=720:720:(ow-iw)/2:(oh-ih)/2:color=black,fps=30"
+                ),
+                "-r", "30",
+                "-t", str(SNIPPET_DURATION),
+                "-shortest",
+                "-movflags", "+faststart",
+                output_path,
+            ]
+        else:
+            # No artwork: a plain dark square keeps the clip playable anyway.
+            cmd = [
+                "ffmpeg", "-y",
+                "-ss", str(start_offset),
+                "-t", str(SNIPPET_DURATION),
+                "-i", audio_path,
+                "-f", "lavfi",
+                "-i", "color=c=0x14121d:s=720x720:r=30",
+                "-c:v", "libx264",
+                "-preset", "ultrafast",
+                "-c:a", "aac",
+                "-b:a", "192k",
+                "-pix_fmt", "yuv420p",
+                "-r", "30",
+                "-t", str(SNIPPET_DURATION),
+                "-shortest",
+                "-movflags", "+faststart",
+                output_path,
+            ]
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        try:
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=180.0)
+        except asyncio.TimeoutError:
+            proc.kill()
+            raise TimeoutError("ffmpeg timed out while encoding the snippet") from None
+
+        if proc.returncode != 0:
+            logger.error(
+                "ffmpeg exited with code %d: %s",
+                proc.returncode,
+                stderr.decode(errors="replace"),
+            )
+            raise RuntimeError("ffmpeg failed to encode the snippet")
+    finally:
+        if normalized_cover and os.path.exists(normalized_cover):
+            os.remove(normalized_cover)
 
     logger.info("Snippet written to %s (%d bytes)", output_path, os.path.getsize(output_path))
 
@@ -235,6 +315,77 @@ async def cut_audio_snippet(
         raise RuntimeError("ffmpeg failed to cut the snippet")
 
     logger.info("Snippet written to %s (%d bytes)", output_path, os.path.getsize(output_path))
+
+
+async def shrink_video_to_fit(
+    output_path: str,
+    max_bytes: int,
+    duration: float = SNIPPET_DURATION,
+) -> None:
+    """Re-encode ``output_path`` in place until it is at most ``max_bytes``.
+
+    The render favours speed over size, which on a busy cover (or a looping
+    GIF) can land well above Discord's upload ceiling. Rather than dropping the
+    half-done clip, encode it again at a bitrate worked backwards from the
+    limit, stepping the resolution down only if the first pass still does not
+    fit. Audio is kept comfortably listenable throughout.
+    """
+    duration = max(float(duration or SNIPPET_DURATION), 1.0)
+    #: Resolution and audio bitrate per attempt. The video bitrate for each is
+    #: whatever the caller's ceiling leaves over after the audio and muxing.
+    attempts = ((720, 96), (540, 80), (360, 64))
+    last_error = ""
+
+    for height, audio_kbps in attempts:
+        total_kbps = int(max_bytes * 8 * 0.9 / duration / 1000)
+        video_kbps = max(100, total_kbps - audio_kbps)
+        candidate = f"{output_path}.shrink.mp4"
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-i", output_path,
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-b:v", f"{video_kbps}k",
+            "-maxrate", f"{video_kbps}k",
+            "-bufsize", f"{video_kbps * 2}k",
+            "-vf", f"scale=-2:{height}",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac",
+            "-b:a", f"{audio_kbps}k",
+            "-movflags", "+faststart",
+            candidate,
+        ]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
+        )
+        try:
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=180.0)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            last_error = "timed out"
+            continue
+
+        if proc.returncode != 0 or not os.path.exists(candidate):
+            last_error = stderr.decode(errors="replace")[:300]
+            logger.warning("Compressing the snippet at %dp failed: %s", height, last_error)
+            continue
+
+        size = os.path.getsize(candidate)
+        if size <= max_bytes:
+            os.replace(candidate, output_path)
+            logger.info(
+                "Compressed snippet to %d bytes at %dp (%dk video)",
+                size, height, video_kbps,
+            )
+            return
+        os.remove(candidate)
+        last_error = f"{size} bytes at {height}p"
+
+    raise RuntimeError(
+        f"the clip could not be compressed under {max_bytes / (1024 * 1024):.0f} MB"
+        + (f" ({last_error})" if last_error else "")
+    )
 
 
 def status_card(content: str) -> SimpleLayout:

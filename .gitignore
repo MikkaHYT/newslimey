@@ -180,3 +180,15 @@ bruxvault.json.tmp
 # Groupbuy stats cards: each server's card message id and field values.
 groupbuystats.json
 groupbuystats.tmp
+
+# Lavalink: the jar, plugins and logs are downloaded/created locally.
+lavalink/Lavalink.jar
+lavalink/plugins/*.jar
+lavalink/logs/
+lavalink/lavalink.log
+# Holds the node password and the burner account's YouTube refresh token.
+lavalink/application.yml
+
+# yt-dlp session cookies for !repost and station radio links (secret).
+cookies.txt
+

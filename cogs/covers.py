@@ -987,7 +987,28 @@ class Covers(commands.Cog):
             if filename and not (COVER_CACHE_DIR / str(filename)).is_file():
                 logger.info("[Covers] Cached file for '%s' is gone; re-resolving", key)
                 return None
+        if not all(media_cache.url_is_current(cover.get("media_url")) for cover in covers):
+            logger.info("[Covers] Cached links for '%s' point at another bucket; re-resolving", key)
+            return None
         return [dict(cover) for cover in covers]
+
+    async def _refresh_hosted(self, covers: list[dict[str, Any]]) -> None:
+        """Put back any cached cover the bucket's expiry has deleted.
+
+        Cached covers are answered without touching the bucket, so a purged
+        object would otherwise be shown as a dead link. ``media_cache``
+        re-encodes the file on its way back up.
+        """
+        filenames = [str(cover["file"]) for cover in covers if cover.get("file")]
+        if not filenames:
+            return
+        await asyncio.gather(
+            *(
+                media_cache.ensure_media("Covers", filename, COVER_CACHE_DIR / filename)
+                for filename in filenames
+            ),
+            return_exceptions=True,
+        )
 
     async def fetch_song_covers(
         self,
@@ -1009,6 +1030,7 @@ class Covers(commands.Cog):
         cached = self.cached_song_covers(key)
         if cached is not None:
             logger.debug("[Covers] Cache hit for '%s'", key)
+            await self._refresh_hosted(cached)
             return cached
 
         covers = await self._fetch_song_covers_uncached(title, path, titles[1:])

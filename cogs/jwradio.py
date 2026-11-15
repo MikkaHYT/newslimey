@@ -88,6 +88,12 @@ FILTERS: dict[str, tuple[str, str, Optional[str]]] = {
 }
 
 
+#: How often the radio checks that its card is still in the channel. The card
+#: *is* the interface in a radio channel, so one that has gone missing is put
+#: back rather than leaving the radio playing with nothing to press.
+CARD_WATCH_INTERVAL = 90
+
+
 QUEUE_HINT = (
     "-# **Queue a song:** just type the song name in this channel -- "
     "or drop an MP3 file here and it'll be queued up next!"
@@ -1195,28 +1201,33 @@ class JWRadioPlayer:
             await self.update_message()
 
     async def update_message(self):
+        """Repaint the radio card, putting a fresh one up if it has gone.
+
+        The card is the whole interface in a radio channel, so an edit that
+        finds it gone — cleared by hand, or caught by the channel's clean-up —
+        has to end in a new card rather than in an empty channel.
+        """
         try:
             view = JWRadioView(self)
             if self.message is not None:
-                await self.message.edit(view=view)
-            else:
-                channel = self.cog.get_radio_channel(self.guild_id)
-                if channel is None:
+                try:
+                    await self.message.edit(view=view)
+                    self.cog.start_card_watch()
                     return
-                self.message = await channel.send(view=view)
-                await self.cog.update_settings_message(self.guild_id, self.message.id)
-        except discord.NotFound:
-            self.message = None
+                except discord.NotFound:
+                    self.message = None
+                except discord.HTTPException:
+                    logger.exception("[Radio] Could not update the radio UI")
+                    return
+
             channel = self.cog.get_radio_channel(self.guild_id)
             if channel is None:
                 return
-            try:
-                self.message = await channel.send(view=JWRadioView(self))
-                await self.cog.update_settings_message(self.guild_id, self.message.id)
-            except Exception:
-                logger.exception("[Radio] Could not repost the radio UI")
+            self.message = await channel.send(view=view)
+            self.cog.update_settings_message(self.guild_id, self.message.id)
+            self.cog.start_card_watch()
         except Exception:
-            logger.exception("[Radio View Error]")
+            logger.exception("[Radio] Could not post the radio UI")
 
 
 class JWRadioView(discord.ui.LayoutView):
@@ -1243,6 +1254,7 @@ class JWRadioView(discord.ui.LayoutView):
                     LoopButton(player),
                 )
             )
+            container.add_item(discord.ui.ActionRow(StationSwitchButton(player)))
             self.add_item(container)
             return
 
@@ -1276,6 +1288,7 @@ class JWRadioView(discord.ui.LayoutView):
                 LoopButton(player),
             )
         )
+        container.add_item(discord.ui.ActionRow(StationSwitchButton(player)))
 
         uploads = player.cog.get_uploads(player.guild_id)
         if uploads:
@@ -1363,6 +1376,47 @@ class PreviousButton(discord.ui.Button):
     async def callback(self, interaction):
         await interaction.response.defer()
         await self.player.previous()
+
+
+class StationSwitchButton(discord.ui.Button):
+    """Hands the voice channel and this card straight back to the station."""
+
+    def __init__(self, player: JWRadioPlayer):
+        super().__init__(
+            label="Station",
+            emoji="📻",
+            style=discord.ButtonStyle.secondary,
+            custom_id="jwradio_to_station",
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        # Answer before doing the work: the switch joins a voice channel and
+        # repaints the card through the node, and a slow join must never leave
+        # the member watching a spinner that never resolves.
+        await interaction.response.defer(ephemeral=True)
+        try:
+            station = interaction.client.get_cog("Station")
+            if station is None:
+                text = "❌ The station radio isn't loaded."
+            else:
+                switched = await asyncio.wait_for(
+                    station.switch_to_station(interaction.guild), timeout=60
+                )
+                text = (
+                    "📻 Back on the station."
+                    if switched
+                    else "❌ I couldn't switch back to the station."
+                )
+        except asyncio.TimeoutError:
+            logger.warning("[Station] switching back to the station timed out")
+            text = "❌ Switching back took too long. Try the button again."
+        except Exception:
+            logger.exception("[Station] could not switch back to the station")
+            text = "❌ I couldn't switch back to the station."
+        try:
+            await interaction.followup.send(view=simple_view(text), ephemeral=True)
+        except Exception:
+            logger.exception("[Station] could not send the switch result")
 
 
 class UploadsSelect(discord.ui.Select):
@@ -1510,6 +1564,7 @@ class JWRadio(commands.Cog):
         self._settings = self._load_settings()
         self._uploads = self._load_uploads()
         self._ready_done = False
+        self._card_watch: asyncio.Task | None = None
 
     # ------------------------------------------------------------------
     # Settings persistence
@@ -1658,6 +1713,39 @@ class JWRadio(commands.Cog):
         if guild_id not in self.players:
             self.players[guild_id] = JWRadioPlayer(self, guild_id)
         return self.players[guild_id]
+
+    # ------------------------------------------------------------------
+    # Card watchdog
+    # ------------------------------------------------------------------
+
+    def start_card_watch(self) -> None:
+        """Keep an eye on the radio card, once per process."""
+        if self._card_watch is not None and not self._card_watch.done():
+            return
+        self._card_watch = self.bot.loop.create_task(self._watch_cards())
+
+    async def _watch_cards(self) -> None:
+        """Repaint every radio card, and put back one that has gone missing.
+
+        An edit is the cheapest way to find out whether the card is still
+        there: it changes nothing when it is, and the repost in
+        :meth:`JWRadioPlayer.update_message` posts a fresh one when it is not,
+        so a cleared interface comes back on its own.
+        """
+        try:
+            while True:
+                await asyncio.sleep(CARD_WATCH_INTERVAL)
+                for player in list(self.players.values()):
+                    voice = player.voice
+                    if player.message is None and not (
+                        voice is not None and voice.is_connected()
+                    ):
+                        continue
+                    await player.update_message()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("[Radio] The card watchdog stopped")
 
     async def _auto_delete(self, message, delay: float = 8.0):
         await asyncio.sleep(delay)
@@ -2098,6 +2186,9 @@ class JWRadio(commands.Cog):
             self._save_settings()
 
     def cog_unload(self):
+        if self._card_watch is not None and not self._card_watch.done():
+            self._card_watch.cancel()
+        self._card_watch = None
         asyncio.create_task(self.api.close())
         for player in self.players.values():
             if player.voice:

@@ -1324,6 +1324,26 @@ class VaultStore:
         except Exception:
             logger.exception("[Vault] Could not save %s", VAULT_DATA_PATH)
 
+    async def apply_import(
+        self,
+        records: dict[str, dict],
+        target_scope: int,
+        market: dict | None = None,
+    ) -> dict:
+        """Replace one scope's collections with an imported set.
+
+        Only ``<target_scope>:*`` entries are touched, so importing a server's
+        vault can't disturb another server's collection or the shared one. The
+        lock is held across the merge and the save so a live ``,vault`` command
+        can't write over the import half-way through.
+        """
+        from utils.core.econ_import import merge_vault_scope
+
+        async with self._lock:
+            result = merge_vault_scope(self._data, target_scope, records, market)
+            self._save_locked()
+            return result
+
     # -- catalog -----------------------------------------------------
 
     def get_price(self, key: str) -> Optional[int]:

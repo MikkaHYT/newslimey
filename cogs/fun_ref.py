@@ -11,16 +11,18 @@
     ,requestfight @a @b let two tagged members fight without typing anything
     ,fighttop [count]   the members with the most fight wins
 
-The metres are judged live: every use re-reads as much of the member's recent
-chat as it can find and asks the AI for a new number, so the verdict follows the
-conversation instead of freezing the first time somebody asked. Run ``,gay`` twice
-and you can get two different answers - that is the point, not a bug.
+The metres are judged live: every use re-reads the last 100 messages of the
+channel the command ran in and asks the AI for a new number, so the verdict
+follows the conversation instead of freezing the first time somebody asked. Run
+``,gay`` twice and you can get two different answers - that is the point, not a
+bug.
 The ``8==D`` drawing is built from whatever number came back - nothing is
-remembered between runs.
-When the AI is unavailable the number falls back to a plain random draw.
+remembered between runs. There is no random fallback: if the AI cannot give a
+number, the command says so and asks you to try again.
 
-``,ship`` hands the AI both members' recent chat at once, so the score reacts to
-the *pair* rather than to one of them - and it is re-judged on every run too.
+``,ship`` hands the AI both members' chat from that same channel at once, so the
+score reacts to the *pair* rather than to one of them - and it is re-judged on
+every run too.
 
 ``,makeout`` is drawn fresh each time as well: a kiss either has tongue or it
 doesn't, and it is funnier that way.
@@ -757,40 +759,35 @@ class FunExtra(commands.Cog, name="FunExtra"):
         *,
         member: Optional[discord.Member] = None,
         channel: Optional[discord.abc.Messageable] = None,
-    ) -> int:
+    ) -> Optional[int]:
         """Judge a member's number from their chat, fresh on every run.
 
-        Nothing is stored: the AI reads the member's recent messages each time
-        the command runs, so the number moves with the conversation instead of
-        being frozen the first time somebody asked. If the AI gives nothing
-        usable the number falls back to a plain random draw, so the metre always
-        answers.
+        Nothing is stored: the AI reads the last 100 messages of the current
+        channel each time the command runs, so the number moves with the
+        conversation instead of being frozen the first time somebody asked.
+        ``None`` means the AI gave nothing usable - callers say so rather than
+        inventing a random number.
         """
         low, high = KINDS[kind]
-        decided = await self.ai_number(
+        return await self.ai_number(
             kind, [member] if member is not None else [], low, high, channel
         )
-        if decided is None:
-            decided = random.randint(low, high)
-        return decided
 
     async def pair(
         self,
         *,
         members: Sequence[discord.Member] = (),
         channel: Optional[discord.abc.Messageable] = None,
-    ) -> int:
+    ) -> Optional[int]:
         """Judge how compatible two members are, fresh from the current chat.
 
-        The AI is handed both members' recent chat together, so the score reacts
-        to the pair rather than to just one of them. Nothing is stored, so the
-        score is re-decided on every run.
+        The AI is handed both members' chat from the last 100 messages of the
+        channel together, so the score reacts to the pair rather than to just
+        one of them. Nothing is stored, so the score is re-decided on every run.
+        ``None`` means no verdict came back, and the command says so.
         """
         low, high = PERCENT_RANGE
-        decided = await self.ai_number("ship", list(members), low, high, channel)
-        if decided is None:
-            decided = random.randint(low, high)
-        return decided
+        return await self.ai_number("ship", list(members), low, high, channel)
 
     # ------------------------------------------------------------------
     # Fight records
@@ -882,6 +879,14 @@ class FunExtra(commands.Cog, name="FunExtra"):
         target = member or ctx.author
         async with ctx.typing():
             percent = await self.meter("pussy", member=target, channel=ctx.channel)
+        if percent is None:
+            await ctx.send(
+                view=notice(
+                    "The AI couldn't judge that just now — try again in a moment.",
+                    emoji="😹",
+                )
+            )
+            return
         await ctx.send(
             view=panel(
                 discord.ui.TextDisplay(
@@ -1031,6 +1036,14 @@ class FunExtra(commands.Cog, name="FunExtra"):
 
         async with ctx.typing():
             percent = await self.pair(members=(first, other), channel=ctx.channel)
+        if percent is None:
+            await ctx.send(
+                view=notice(
+                    "The AI couldn't judge that pair just now — try again in a moment.",
+                    emoji="💞",
+                )
+            )
+            return
         await ctx.send(
             view=panel(
                 discord.ui.TextDisplay(

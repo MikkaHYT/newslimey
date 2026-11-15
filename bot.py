@@ -25,7 +25,11 @@ from utils.cache import Cache
 from utils import refcompat
 from utils.core.economy_scope import install_interaction_scope
 from utils.core.http_session import close_shared_session
-from utils.core.settings import BOT_ADMINS_KEY, COMMAND_LOG_EXCLUDED_KEY
+from utils.core.settings import (
+    BOT_ADMINS_KEY,
+    COMMAND_LOG_EXCLUDED_KEY,
+    CRASH_ADMINS_KEY,
+)
 from utils.core.eras import load_application_emojis
 from utils.security import hash_user_id_analytics as hash_user_id
 
@@ -272,6 +276,11 @@ class DiscordBot(commands.Bot):
         #: ``bot_settings`` under :data:`BOT_ADMINS_KEY` and managed with
         #: ``!admin allow`` / ``!admin deny``.
         self.bot_admin_ids: set[int] = set()
+        #: User IDs allowed to run `!crashadmin` without the rest of the admin
+        #: commands. Its own list so the grant stays scoped to the crash panel;
+        #: persisted under :data:`CRASH_ADMINS_KEY` and managed with
+        #: ``!admin crashadmin add|remove``.
+        self.crash_admin_ids: set[int] = set()
         # Per-interaction guardrail cache so centralized tree checks and per-cog
         # interaction_check don't duplicate DB work or send double responses.
         self._guardrail_status: dict[int, tuple[float, bool]] = {}
@@ -383,6 +392,46 @@ class DiscordBot(commands.Bot):
             return False
         self.bot_admin_ids.discard(user_id)
         await self._persist_bot_admins()
+        return True
+
+    async def _load_crash_admins(self) -> None:
+        """Read the persisted crash-admin list into memory at startup."""
+        settings = getattr(self, "dash_settings", None)
+        if settings is None:
+            return
+        stored = settings.stored(CRASH_ADMINS_KEY)
+        ids: set[int] = set()
+        if isinstance(stored, (list, tuple, set)):
+            for value in stored:
+                try:
+                    ids.add(int(value))
+                except (TypeError, ValueError):
+                    continue
+        self.crash_admin_ids = ids
+
+    async def _persist_crash_admins(self) -> None:
+        """Write :attr:`crash_admin_ids` back to the settings store."""
+        settings = getattr(self, "dash_settings", None)
+        if settings is None:
+            raise RuntimeError("the settings store isn't ready yet")
+        await settings.set_value(CRASH_ADMINS_KEY, sorted(self.crash_admin_ids))
+
+    async def add_crash_admin(self, user_id: int) -> bool:
+        """Grant *user_id* `!crashadmin`. False if they already had it."""
+        user_id = int(user_id)
+        if user_id in self.crash_admin_ids:
+            return False
+        self.crash_admin_ids.add(user_id)
+        await self._persist_crash_admins()
+        return True
+
+    async def remove_crash_admin(self, user_id: int) -> bool:
+        """Revoke *user_id*'s crash access. False if it wasn't set."""
+        user_id = int(user_id)
+        if user_id not in self.crash_admin_ids:
+            return False
+        self.crash_admin_ids.discard(user_id)
+        await self._persist_crash_admins()
         return True
 
     # -- developer-channel command log -------------------------------------
@@ -790,13 +839,17 @@ class DiscordBot(commands.Bot):
             # Runs before every prefix command so it can pick the economy scope
             # of the server the command came from. Slash commands and buttons
             # never reach this hook, so install the hooks that cover them too.
-            self.before_invoke(self._apply_economy_scope)
-            self.before_invoke(self._enforce_dashboard_disables)
+            self.before_invoke(self._run_before_invoke)
             install_interaction_scope(self)
             await self._load_bot_admins()
             if self.bot_admin_ids:
                 self.logger.info(
                     f"Loaded {len(self.bot_admin_ids)} extra bot admin(s) from settings."
+                )
+            await self._load_crash_admins()
+            if self.crash_admin_ids:
+                self.logger.info(
+                    f"Loaded {len(self.crash_admin_ids)} crash admin(s) from settings."
                 )
             await self._load_command_log_exclusions()
             if self.command_log_excluded_guilds:
@@ -1085,6 +1138,17 @@ class DiscordBot(commands.Bot):
                 reply=True,
             )
             raise commands.CheckFailure("disabled on this server from the dashboard")
+
+    async def _run_before_invoke(self, ctx: Context) -> None:
+        """Run the economy-scope and dashboard-disable checks as one hook.
+
+        ``commands.Bot.before_invoke`` stores a single callable rather than a
+        list, so registering these separately leaves only the last one
+        installed. That silently put every prefix command on the shared scope,
+        even in servers that run their own economy.
+        """
+        await self._apply_economy_scope(ctx)
+        await self._enforce_dashboard_disables(ctx)
 
     async def _apply_economy_scope(self, ctx: Context) -> None:
         """Run this command against the economy scope its server uses.

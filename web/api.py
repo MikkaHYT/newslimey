@@ -235,13 +235,28 @@ async def overview(request: web.Request) -> web.Response:
     for guild in bot.guilds:
         client = guild.voice_client
         if client and client.channel:
+            # The wavelink player and the mixtape player name their state
+            # differently (``playing`` attribute vs ``is_playing()``), so read
+            # whichever this client has rather than assuming one.
+            def _state(*names: str) -> bool:
+                for name in names:
+                    value = getattr(client, name, None)
+                    if callable(value):
+                        try:
+                            value = value()
+                        except Exception:
+                            continue
+                    if value is not None:
+                        return bool(value)
+                return False
+
             voice.append(
                 {
                     "guild_id": str(guild.id),
                     "guild": guild.name,
                     "channel": client.channel.name,
-                    "playing": bool(client.is_playing()),
-                    "paused": bool(client.is_paused()),
+                    "playing": _state("is_playing", "playing"),
+                    "paused": _state("is_paused", "paused"),
                 }
             )
 

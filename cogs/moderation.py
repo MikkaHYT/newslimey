@@ -77,6 +77,430 @@ async def _save_hidden_channels(
     )
 
 
+#: ``bot_settings`` key holding, per guild, the role ids ``jail`` takes away on
+#: top of the member's other roles and ``unjail`` hands back. Managed with
+#: ``!jailremove`` and the ``!jailsettings`` menu.
+JAIL_REMOVE_ROLES_KEY = "jail_remove_roles"
+
+#: ``bot_settings`` key holding, per guild, whether ``jail`` strips every role
+#: (the default, and the behaviour before this setting existed) or only the
+#: roles listed in :data:`JAIL_REMOVE_ROLES_KEY`.
+JAIL_STRIP_ALL_KEY = "jail_strip_all"
+
+
+def _jail_settings_store(bot) -> Any:
+    """The dashboard settings mirror, or ``None`` before it has loaded."""
+    return getattr(bot, "dash_settings", None)
+
+
+def jail_remove_roles(bot, guild_id: int) -> list[int]:
+    """The role ids ``jail`` always takes away and ``unjail`` hands back."""
+    settings = _jail_settings_store(bot)
+    if settings is None:
+        return []
+    raw = settings.stored(JAIL_REMOVE_ROLES_KEY, guild_id=int(guild_id))
+    if not isinstance(raw, (list, tuple)):
+        return []
+    role_ids: list[int] = []
+    for value in raw:
+        try:
+            role_id = int(value)
+        except (TypeError, ValueError):
+            continue
+        if role_id not in role_ids:
+            role_ids.append(role_id)
+    return role_ids
+
+
+def jail_strip_all(bot, guild_id: int) -> bool:
+    """Whether ``jail`` takes every role, not just the configured ones."""
+    settings = _jail_settings_store(bot)
+    if settings is None:
+        return True
+    return settings.flag(JAIL_STRIP_ALL_KEY, True, guild_id=int(guild_id))
+
+
+async def set_jail_remove_roles(bot, guild_id: int, role_ids: list[int]) -> None:
+    """Save the roles ``jail`` should take away, in the order given."""
+    settings = _jail_settings_store(bot)
+    if settings is None:
+        raise RuntimeError("The settings store isn't ready yet — try again in a moment.")
+    await settings.set_value(
+        JAIL_REMOVE_ROLES_KEY, list(role_ids) or None, guild_id=int(guild_id)
+    )
+
+
+async def set_jail_strip_all(bot, guild_id: int, enabled: bool) -> None:
+    """Save whether ``jail`` should take every role or only the configured ones."""
+    settings = _jail_settings_store(bot)
+    if settings is None:
+        raise RuntimeError("The settings store isn't ready yet — try again in a moment.")
+    await settings.set_flag(JAIL_STRIP_ALL_KEY, bool(enabled), guild_id=int(guild_id))
+
+
+def _role_label(guild: discord.Guild, role_id: int) -> str:
+    """A role mention, or a readable fallback once the role is deleted."""
+    role = guild.get_role(int(role_id))
+    return role.mention if role is not None else f"`{role_id}` (deleted role)"
+
+
+#: ``bot_settings`` key holding, per guild, the voice channels that count the
+#: members holding one role: ``{role_id: channel_id}``. Managed with
+#: ``!rolecount``.
+ROLE_COUNTERS_KEY = "role_counters"
+
+
+def _decode_role_counters(raw: Any) -> dict[int, int]:
+    """Normalise a stored counter map, dropping anything unreadable."""
+    if isinstance(raw, dict):
+        pairs = raw.items()
+    elif isinstance(raw, (list, tuple)):
+        pairs = raw
+    else:
+        return {}
+    counters: dict[int, int] = {}
+    for key, value in pairs:
+        try:
+            counters[int(key)] = int(value)
+        except (TypeError, ValueError):
+            continue
+    return counters
+
+
+def role_counters(bot, guild_id: int) -> dict[int, int]:
+    """The role count channels configured for a guild, ``{role_id: channel_id}``."""
+    settings = getattr(bot, "dash_settings", None)
+    if settings is None:
+        return {}
+    return _decode_role_counters(
+        settings.stored(ROLE_COUNTERS_KEY, guild_id=int(guild_id))
+    )
+
+
+async def set_role_counters(bot, guild_id: int, counters: dict[int, int]) -> None:
+    """Save the role count channels for a guild."""
+    settings = getattr(bot, "dash_settings", None)
+    if settings is None:
+        raise RuntimeError("The settings store isn't ready yet — try again in a moment.")
+    payload = {
+        str(int(role_id)): int(channel_id)
+        for role_id, channel_id in counters.items()
+    }
+    await settings.set_value(
+        ROLE_COUNTERS_KEY, payload or None, guild_id=int(guild_id)
+    )
+
+
+class JailSettingsView(discord.ui.View):
+    """The ``!jailsettings`` control panel for the jail command."""
+
+    def __init__(
+        self, cog: "Moderation", guild: discord.Guild, author_id: int
+    ) -> None:
+        super().__init__(timeout=600)
+        self.cog = cog
+        self.guild = guild
+        self.author_id = author_id
+        self.message: Optional[discord.Message] = None
+        self._sync_strip_button()
+
+    @property
+    def bot(self):
+        return self.cog.bot
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message(
+                "Only the admin who opened this menu can change these settings.",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    def _sync_strip_button(self) -> None:
+        if jail_strip_all(self.bot, self.guild.id):
+            self.strip_all.label = "Strip all roles: ON"
+            self.strip_all.style = discord.ButtonStyle.success
+        else:
+            self.strip_all.label = "Strip all roles: OFF"
+            self.strip_all.style = discord.ButtonStyle.secondary
+
+    async def render(self) -> discord.Embed:
+        settings = await self.bot.database.get_jail_settings(self.guild.id)
+        jail_role_id = getattr(settings, "jail_role_id", None)
+        jail_channel_id = getattr(settings, "jail_channel_id", None)
+        role = self.guild.get_role(jail_role_id) if jail_role_id else None
+        channel = self.guild.get_channel(jail_channel_id) if jail_channel_id else None
+        role_ids = jail_remove_roles(self.bot, self.guild.id)
+        removed = (
+            "\n".join(
+                f"• {_role_label(self.guild, role_id)}" for role_id in role_ids
+            )
+            or "*none* — use the button below to add one"
+        )
+
+        embed = discord.Embed(
+            title="🔒 Jail settings",
+            description=(
+                "How `jail` and `unjail` treat this server. Picking a role or a "
+                "channel saves it immediately."
+            ),
+            color=discord.Color.blurple(),
+        )
+        embed.add_field(
+            name="Jail role",
+            value=role.mention if role else "❌ not set — pick one below",
+            inline=True,
+        )
+        embed.add_field(
+            name="Jail channel",
+            value=channel.mention if channel else "❌ not set — pick one below",
+            inline=True,
+        )
+        embed.add_field(name="Taken away on jail", value=removed, inline=False)
+        embed.add_field(
+            name="Strip all roles",
+            value=(
+                "**ON** — every role is taken on jail and handed back on release."
+                if jail_strip_all(self.bot, self.guild.id)
+                else "**OFF** — only the roles above are taken on jail and handed "
+                "back on release; everyone keeps the rest."
+            ),
+            inline=False,
+        )
+        embed.set_footer(
+            text="unjail and an expired sentence both give the taken roles back."
+        )
+        return embed
+
+    async def refresh(self, interaction: discord.Interaction) -> None:
+        self._sync_strip_button()
+        await interaction.response.edit_message(embed=await self.render(), view=self)
+
+    async def refresh_message(self) -> None:
+        if self.message is None:
+            return
+        self._sync_strip_button()
+        try:
+            await self.message.edit(embed=await self.render(), view=self)
+        except discord.HTTPException:
+            pass
+
+    @discord.ui.select(
+        cls=discord.ui.RoleSelect,
+        placeholder="Set the jail role",
+        min_values=1,
+        max_values=1,
+        row=0,
+    )
+    async def pick_jail_role(
+        self, interaction: discord.Interaction, select: discord.ui.RoleSelect
+    ) -> None:
+        role = select.values[0]
+        if role.is_default():
+            return await interaction.response.send_message(
+                "`@everyone` can't be the jail role.", ephemeral=True
+            )
+        settings = await self.bot.database.get_jail_settings(self.guild.id)
+        channel_id = getattr(settings, "jail_channel_id", None)
+        await self.bot.database.set_jail_settings(
+            self.guild.id, role.id, channel_id
+        )
+        self._sync_strip_button()
+        await interaction.response.edit_message(embed=await self.render(), view=self)
+
+    @discord.ui.select(
+        cls=discord.ui.ChannelSelect,
+        placeholder="Set the jail channel",
+        channel_types=[discord.ChannelType.text],
+        min_values=1,
+        max_values=1,
+        row=1,
+    )
+    async def pick_jail_channel(
+        self, interaction: discord.Interaction, select: discord.ui.ChannelSelect
+    ) -> None:
+        settings = await self.bot.database.get_jail_settings(self.guild.id)
+        role_id = getattr(settings, "jail_role_id", None)
+        if not role_id:
+            return await interaction.response.send_message(
+                "Pick the jail role first — I save the pair together.", ephemeral=True
+            )
+        channel_id = int(select.values[0].id)
+        await self.bot.database.set_jail_settings(
+            self.guild.id, int(role_id), channel_id
+        )
+        self._sync_strip_button()
+        await interaction.response.edit_message(embed=await self.render(), view=self)
+
+    @discord.ui.button(
+        label="Add taken role", style=discord.ButtonStyle.primary, row=2
+    )
+    async def add_role(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        await interaction.response.edit_message(
+            embed=await self.render(), view=JailAddRolesView(self)
+        )
+
+    @discord.ui.button(
+        label="Remove taken role", style=discord.ButtonStyle.secondary, row=2
+    )
+    async def remove_role(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not jail_remove_roles(self.bot, self.guild.id):
+            return await interaction.response.send_message(
+                "No role is configured to be taken away yet.", ephemeral=True
+            )
+        await interaction.response.edit_message(
+            embed=await self.render(), view=JailRemoveRolesView(self)
+        )
+
+    @discord.ui.button(
+        label="Strip all roles: ON", style=discord.ButtonStyle.success, row=2
+    )
+    async def strip_all(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        enabled = not jail_strip_all(self.bot, self.guild.id)
+        try:
+            await set_jail_strip_all(self.bot, self.guild.id, enabled)
+        except RuntimeError as exc:
+            return await interaction.response.send_message(str(exc), ephemeral=True)
+        await self.refresh(interaction)
+
+    @discord.ui.button(label="Close", style=discord.ButtonStyle.danger, row=2)
+    async def close(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        await interaction.response.edit_message(view=None)
+
+
+class JailAddRolesView(discord.ui.View):
+    """Role picker for adding roles jail should take away."""
+
+    def __init__(self, parent: JailSettingsView) -> None:
+        super().__init__(timeout=600)
+        self.parent = parent
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await self.parent.interaction_check(interaction)
+
+    @discord.ui.select(
+        cls=discord.ui.RoleSelect,
+        placeholder="Pick the roles jail should take away",
+        min_values=1,
+        max_values=10,
+        row=0,
+    )
+    async def add(
+        self, interaction: discord.Interaction, select: discord.ui.RoleSelect
+    ) -> None:
+        guild = self.parent.guild
+        role_ids = jail_remove_roles(self.parent.bot, guild.id)
+        settings = await self.parent.bot.database.get_jail_settings(guild.id)
+        jail_role_id = getattr(settings, "jail_role_id", None)
+
+        added: list[str] = []
+        already: list[str] = []
+        refused: list[str] = []
+        for role in select.values:
+            if role.is_default():
+                refused.append("@everyone")
+            elif role.managed:
+                refused.append(f"{role.name} (bot/integration role)")
+            elif jail_role_id and role.id == int(jail_role_id):
+                refused.append(f"{role.name} (that's the jail role)")
+            elif role.id in role_ids:
+                already.append(role.mention)
+            else:
+                role_ids.append(role.id)
+                added.append(role.mention)
+
+        try:
+            await set_jail_remove_roles(self.parent.bot, guild.id, role_ids)
+        except RuntimeError as exc:
+            return await interaction.response.send_message(str(exc), ephemeral=True)
+
+        await interaction.response.edit_message(
+            embed=await self.parent.render(), view=self.parent
+        )
+        lines = []
+        if added:
+            lines.append(f"✅ Jail will now take away: {', '.join(added)}")
+        if already:
+            lines.append(f"• Already set: {', '.join(already)}")
+        if refused:
+            lines.append(f"⚠️ Can't take these away: {', '.join(refused)}")
+        await interaction.followup.send("\n".join(lines), ephemeral=True)
+
+    @discord.ui.button(label="Back", style=discord.ButtonStyle.secondary, row=1)
+    async def back(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        await interaction.response.edit_message(
+            embed=await self.parent.render(), view=self.parent
+        )
+
+
+class JailRemoveRolesView(discord.ui.View):
+    """Picker for dropping a role from the jail removal list."""
+
+    def __init__(self, parent: JailSettingsView) -> None:
+        super().__init__(timeout=600)
+        self.parent = parent
+        options = []
+        for role_id in jail_remove_roles(parent.bot, parent.guild.id)[:25]:
+            role = parent.guild.get_role(role_id)
+            label = role.name if role is not None else f"role {role_id}"
+            options.append(
+                discord.SelectOption(label=label[:100], value=str(role_id))
+            )
+        select = discord.ui.Select(
+            placeholder="Pick a role to stop taking away",
+            options=options,
+            row=0,
+        )
+        select.callback = self.remove
+        self.add_item(select)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await self.parent.interaction_check(interaction)
+
+    async def remove(self, interaction: discord.Interaction) -> None:
+        values = (interaction.data or {}).get("values") or []
+        if not values:
+            return
+        role_id = int(values[0])
+        role_ids = [
+            rid
+            for rid in jail_remove_roles(self.parent.bot, self.parent.guild.id)
+            if rid != role_id
+        ]
+        try:
+            await set_jail_remove_roles(
+                self.parent.bot, self.parent.guild.id, role_ids
+            )
+        except RuntimeError as exc:
+            return await interaction.response.send_message(str(exc), ephemeral=True)
+        await interaction.response.edit_message(
+            embed=await self.parent.render(), view=self.parent
+        )
+        await interaction.followup.send(
+            f"✅ {_role_label(self.parent.guild, role_id)} is no longer taken away on jail.",
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="Back", style=discord.ButtonStyle.secondary, row=1)
+    async def back(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        await interaction.response.edit_message(
+            embed=await self.parent.render(), view=self.parent
+        )
+
+
 def _bot_admin_or_manage_messages() -> Any:
     """Allow bot admins anywhere, or anyone with Manage Messages.
 
@@ -202,6 +626,68 @@ class Moderation(commands.Cog, name="Moderation"):
             except discord.HTTPException:
                 pass
 
+    @staticmethod
+    def _role_member_count(guild: discord.Guild, role: discord.Role) -> int:
+        """How many members hold ``role`` — bots included, as Discord counts them."""
+        return sum(1 for member in guild.members if role in member.roles)
+
+    @staticmethod
+    def _role_counter_name(role: discord.Role, count: int) -> str:
+        """The channel name for a counter; Discord caps names at 100 characters."""
+        return f"{role.name[:70]}: {count:,}"[:100]
+
+    async def _create_role_counter_channel(
+        self, guild: discord.Guild, role: discord.Role
+    ) -> discord.VoiceChannel:
+        """Create a locked voice channel showing how many members hold ``role``."""
+        name = self._role_counter_name(role, self._role_member_count(guild, role))
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(connect=False)
+        }
+        return await guild.create_voice_channel(
+            name=name, overwrites=overwrites, position=0
+        )
+
+    async def _update_role_counters(self, guild: discord.Guild) -> None:
+        """Rename every role count channel so it matches the current membership."""
+        counters = role_counters(self.bot, guild.id)
+        if not counters:
+            return
+        changed = False
+        for role_id, channel_id in list(counters.items()):
+            role = guild.get_role(role_id)
+            if role is None:
+                # The role was deleted; the entry stays so `!rolecount remove`
+                # can still clear it, but there is nothing to rename.
+                continue
+            vc = guild.get_channel(channel_id)
+            if not isinstance(vc, discord.VoiceChannel):
+                try:
+                    vc = await self._create_role_counter_channel(guild, role)
+                except discord.HTTPException:
+                    continue
+                counters[role_id] = vc.id
+                changed = True
+            name = self._role_counter_name(
+                role, self._role_member_count(guild, role)
+            )
+            if vc.name == name:
+                continue
+            try:
+                # Same rename rate limit as the member count channel; a missed
+                # update is picked up by the periodic sweep.
+                await vc.edit(name=name, reason="Role count auto-sync")
+            except discord.HTTPException:
+                pass
+        if changed:
+            try:
+                await set_role_counters(self.bot, guild.id, counters)
+            except RuntimeError:
+                logger.warning(
+                    "Could not save recreated role count channels for guild %s",
+                    guild.id,
+                )
+
     def _get_mcc_embed(
         self,
         title: str,
@@ -219,6 +705,7 @@ class Moderation(commands.Cog, name="Moderation"):
         """Periodic sync in case events were missed."""
         for guild in self.bot.guilds:
             await self._update_channel(guild)
+            await self._update_role_counters(guild)
 
     @commands.Cog.listener()
     async def on_member_join(self, member):
@@ -251,11 +738,21 @@ class Moderation(commands.Cog, name="Moderation"):
         # ten-minute sweep. Bots don't change the human count.
         if not member.bot:
             await self._update_channel(member.guild)
+        # Role counters do count bots: a bot may hold the role being tracked.
+        await self._update_role_counters(member.guild)
 
     @commands.Cog.listener()
     async def on_member_remove(self, member):
         if not member.bot:
             await self._update_channel(member.guild)
+        await self._update_role_counters(member.guild)
+
+    @commands.Cog.listener()
+    async def on_member_update(self, before, after):
+        """Refresh role counters when a member gains or loses a role."""
+        if before.roles == after.roles:
+            return
+        await self._update_role_counters(after.guild)
 
     async def _check_command_exists(self, command_name: str):
         """
@@ -558,6 +1055,330 @@ class Moderation(commands.Cog, name="Moderation"):
                 title="📊 Member Count Status",
                 description=description,
                 color=color,
+            ),
+            delete_after=20,
+        )
+
+    # ------------------------------------------------------------------
+    # Role count channels
+    # ------------------------------------------------------------------
+    @commands.group(
+        name="rolecount",
+        aliases=["rolecounter"],
+        invoke_without_command=True,
+        description="Voice channels that display how many members hold a role.",
+    )
+    @commands.guild_only()
+    @commands.has_permissions(manage_channels=True)
+    @commands.bot_has_permissions(manage_channels=True)
+    async def rolecount(self, ctx: Context, role: Optional[discord.Role] = None):
+        """Create a count channel for a role, or list the configured ones."""
+        if role is None:
+            return await self._send_role_count_list(ctx)
+        await self._add_role_counter(ctx, role, None)
+
+    @rolecount.command(name="add", description="Create a count channel for a role.")
+    @commands.guild_only()
+    @commands.has_permissions(manage_channels=True)
+    @commands.bot_has_permissions(manage_channels=True)
+    async def rolecount_add(
+        self,
+        ctx: Context,
+        role: discord.Role,
+        channel: Optional[discord.VoiceChannel] = None,
+    ):
+        """Create a counter, or attach it to an existing voice channel."""
+        await self._add_role_counter(ctx, role, channel)
+
+    @rolecount.command(
+        name="remove",
+        aliases=["delete", "del"],
+        description="Delete a role count channel and stop counting that role.",
+    )
+    @commands.guild_only()
+    @commands.has_permissions(manage_channels=True)
+    @commands.bot_has_permissions(manage_channels=True)
+    async def rolecount_remove(self, ctx: Context, role: discord.Role):
+        """Delete the counter channel for a role."""
+        counters = role_counters(self.bot, ctx.guild.id)
+        channel_id = counters.get(role.id)
+        if channel_id is None:
+            return await ctx.reply(
+                embed=self._get_mcc_embed(
+                    title="🚫 None Found",
+                    description=(
+                        f"No role count channel is configured for {role.mention}.\n\n"
+                        f"Use `{await self.bot.get_prefix(ctx.message)}rolecount list` to see them all."
+                    ),
+                    color=discord.Color.red(),
+                ),
+                delete_after=15,
+            )
+
+        vc = ctx.guild.get_channel(channel_id)
+        if not isinstance(vc, discord.VoiceChannel):
+            counters.pop(role.id, None)
+            await set_role_counters(self.bot, ctx.guild.id, counters)
+            return await ctx.reply(
+                embed=self._get_mcc_embed(
+                    title="🧹 Cleared",
+                    description=(
+                        f"The channel for {role.mention} no longer exists, so I "
+                        "removed it from the settings."
+                    ),
+                    color=discord.Color.orange(),
+                ),
+                delete_after=15,
+            )
+
+        if not self._bot_can_manage(vc):
+            return await ctx.reply(
+                embed=self._get_mcc_embed(
+                    title="🚫 Missing Permission",
+                    description=f"I need **Manage Channels** permission in {vc.mention} to delete it.",
+                    color=discord.Color.red(),
+                ),
+                delete_after=10,
+            )
+
+        view = self._MCCDeleteConfirm(timeout=30.0)
+        prompt = await ctx.reply(
+            embed=self._get_mcc_embed(
+                title="🗑️ Confirm Deletion",
+                description=(
+                    f"Delete {vc.mention}, the count channel for {role.mention}?\n\n"
+                    "This deletes the channel and stops counting that role. "
+                    "Click **Delete** to confirm or **Cancel** to keep it."
+                ),
+                color=discord.Color.orange(),
+            ),
+            view=view,
+        )
+
+        await view.wait()
+        if view.confirmed is None:
+            for child in view.children:
+                child.disabled = True
+            await prompt.edit(
+                embed=self._get_mcc_embed(
+                    title="⏰ Timed Out",
+                    description="Deletion confirmation timed out. Nothing was changed.",
+                    color=discord.Color.red(),
+                ),
+                view=view,
+            )
+            return
+
+        if view.confirmed is False:
+            return await prompt.edit(
+                embed=self._get_mcc_embed(
+                    title="❌ Cancelled",
+                    description="Role count channel deletion cancelled.",
+                    color=discord.Color.green(),
+                ),
+                view=view,
+            )
+
+        try:
+            await vc.delete(reason=f"Role count channel removed by {ctx.author}")
+        except discord.Forbidden:
+            return await prompt.edit(
+                embed=self._get_mcc_embed(
+                    title="🚫 Missing Permission",
+                    description=f"I couldn't delete {vc.mention}. Please check my channel permissions.",
+                    color=discord.Color.red(),
+                ),
+                view=None,
+            )
+
+        counters.pop(role.id, None)
+        await set_role_counters(self.bot, ctx.guild.id, counters)
+        await prompt.edit(
+            embed=self._get_mcc_embed(
+                title="🗑️ Deleted",
+                description=f"The count channel for {role.mention} has been deleted.",
+                color=discord.Color.red(),
+            ),
+            view=None,
+        )
+
+    @rolecount.command(
+        name="list",
+        aliases=["show", "status"],
+        description="Show the configured role count channels.",
+    )
+    @commands.guild_only()
+    async def rolecount_list(self, ctx: Context):
+        """List every role counter with its channel and current count."""
+        await self._send_role_count_list(ctx)
+
+    async def _send_role_count_list(self, ctx: Context) -> None:
+        counters = role_counters(self.bot, ctx.guild.id)
+        if not counters:
+            return await ctx.reply(
+                embed=self._get_mcc_embed(
+                    title="📊 Role Count Channels",
+                    description=(
+                        "No role count channels are configured.\n\n"
+                        f"Use `{await self.bot.get_prefix(ctx.message)}rolecount @role` "
+                        "to create one."
+                    ),
+                    color=discord.Color.blue(),
+                ),
+                delete_after=20,
+            )
+
+        lines = []
+        for role_id, channel_id in counters.items():
+            role = ctx.guild.get_role(role_id)
+            vc = ctx.guild.get_channel(channel_id)
+            role_text = role.mention if role else f"`{role_id}` (deleted role)"
+            count_text = (
+                f"**{self._role_member_count(ctx.guild, role):,}** members"
+                if role is not None
+                else "role missing"
+            )
+            channel_text = (
+                f"{vc.mention} (`{vc.name}`)"
+                if isinstance(vc, discord.VoiceChannel)
+                else f"`{channel_id}` (channel missing)"
+            )
+            lines.append(f"• {role_text} — {channel_text} — {count_text}")
+
+        await ctx.reply(
+            embed=self._get_mcc_embed(
+                title="📊 Role Count Channels",
+                description="\n".join(lines),
+            ),
+            delete_after=30,
+        )
+
+    async def _add_role_counter(
+        self,
+        ctx: Context,
+        role: discord.Role,
+        channel: Optional[discord.VoiceChannel],
+    ) -> None:
+        """Create (or point at) the count channel for ``role``."""
+        counters = role_counters(self.bot, ctx.guild.id)
+        prefix = await self.bot.get_prefix(ctx.message)
+
+        if channel is not None:
+            if channel.guild.id != ctx.guild.id:
+                return await ctx.reply(
+                    embed=self._get_mcc_embed(
+                        title="🚫 Invalid Channel",
+                        description="The channel must be in this server.",
+                        color=discord.Color.red(),
+                    ),
+                    delete_after=10,
+                )
+            other = next(
+                (
+                    rid
+                    for rid, cid in counters.items()
+                    if cid == channel.id and rid != role.id
+                ),
+                None,
+            )
+            if other is not None:
+                return await ctx.reply(
+                    embed=self._get_mcc_embed(
+                        title="🚫 Channel In Use",
+                        description=(
+                            f"{channel.mention} already counts "
+                            f"{_role_label(ctx.guild, other)}. Pick another channel "
+                            "or remove that counter first."
+                        ),
+                        color=discord.Color.red(),
+                    ),
+                    delete_after=15,
+                )
+            if not self._bot_can_manage(channel):
+                return await ctx.reply(
+                    embed=self._get_mcc_embed(
+                        title="🚫 Missing Permission",
+                        description=(
+                            f"I need **Manage Channels** permission in "
+                            f"{channel.mention} to rename it."
+                        ),
+                        color=discord.Color.red(),
+                    ),
+                    delete_after=10,
+                )
+
+        existing_id = counters.get(role.id)
+        existing = ctx.guild.get_channel(existing_id) if existing_id else None
+        if channel is None and isinstance(existing, discord.VoiceChannel):
+            count = self._role_member_count(ctx.guild, role)
+            name = self._role_counter_name(role, count)
+            if existing.name != name:
+                try:
+                    await existing.edit(
+                        name=name, reason="Role count channel refresh"
+                    )
+                except discord.HTTPException:
+                    pass
+            return await ctx.reply(
+                embed=self._get_mcc_embed(
+                    title="ℹ️ Already Tracking",
+                    description=(
+                        f"{role.mention} is already counted in {existing.mention}.\n\n"
+                        f"Current count: **{count:,}**\n"
+                        f"• `{prefix}rolecount list` shows every counter.\n"
+                        f"• `{prefix}rolecount remove @role` deletes it."
+                    ),
+                    color=discord.Color.blue(),
+                ),
+                delete_after=20,
+            )
+
+        try:
+            if channel is None:
+                vc = await self._create_role_counter_channel(ctx.guild, role)
+            else:
+                vc = channel
+                await vc.edit(
+                    name=self._role_counter_name(
+                        role, self._role_member_count(ctx.guild, role)
+                    ),
+                    reason=f"Role count channel for {role.name} by {ctx.author}",
+                )
+        except discord.Forbidden:
+            return await ctx.reply(
+                embed=self._get_mcc_embed(
+                    title="🚫 Missing Permission",
+                    description=(
+                        "I need the **Manage Channels** permission to set that "
+                        "channel up as a role counter."
+                    ),
+                    color=discord.Color.red(),
+                ),
+                delete_after=10,
+            )
+
+        counters[role.id] = vc.id
+        try:
+            await set_role_counters(self.bot, ctx.guild.id, counters)
+        except RuntimeError as error:
+            return await ctx.reply(
+                embed=self._get_mcc_embed(
+                    title="🚫 Settings Unavailable",
+                    description=str(error),
+                    color=discord.Color.red(),
+                ),
+                delete_after=10,
+            )
+
+        await ctx.reply(
+            embed=self._get_mcc_embed(
+                title="✅ Role Count Channel Ready",
+                description=(
+                    f"{vc.mention} now shows how many members hold {role.mention}.\n\n"
+                    f"Current count: **{self._role_member_count(ctx.guild, role):,}**\n"
+                    "It updates when members join, leave, or gain or lose the role."
+                ),
+                color=discord.Color.green(),
             ),
             delete_after=20,
         )
@@ -2285,6 +3106,79 @@ class Moderation(commands.Cog, name="Moderation"):
         embed.color = discord.Color.green()
         await status_message.edit(embed=embed)
 
+    @commands.command(
+        name="jailsettings",
+        aliases=["jailmenu"],
+        description="Open the jail settings menu.",
+    )
+    @commands.guild_only()
+    @commands.has_permissions(administrator=True)
+    async def jail_settings(self, ctx: Context):
+        """Open the interactive jail settings menu."""
+        view = JailSettingsView(self, ctx.guild, ctx.author.id)
+        view.message = await ctx.send(embed=await view.render(), view=view)
+
+    @commands.command(
+        name="jailremove",
+        description="Make jail take a role away; unjail hands it back.",
+    )
+    @commands.guild_only()
+    @commands.has_permissions(administrator=True)
+    @commands.bot_has_permissions(manage_roles=True)
+    async def jail_remove_role(self, ctx: Context, role: discord.Role):
+        """Configure a role that `jail` takes away and `unjail` restores."""
+        if role.is_default():
+            return await Embeds.error(
+                ctx, "You can't take `@everyone` away.", reply=False
+            )
+
+        settings = await self.bot.database.get_jail_settings(ctx.guild.id)
+        jail_role_id = getattr(settings, "jail_role_id", None)
+        if jail_role_id and role.id == int(jail_role_id):
+            return await Embeds.error(
+                ctx,
+                "That's the jail role itself — jail adds it, it isn't taken away.",
+                reply=False,
+            )
+        if role.managed:
+            return await Embeds.error(
+                ctx,
+                "That role belongs to a bot or integration, so Discord won't let "
+                "anyone remove it.",
+                reply=False,
+            )
+
+        role_ids = jail_remove_roles(self.bot, ctx.guild.id)
+        if role.id in role_ids:
+            return await Embeds.error(
+                ctx,
+                f"{role.mention} is already taken away on jail. Use "
+                "`!jailsettings` to drop it from the list.",
+                reply=False,
+            )
+
+        role_ids.append(role.id)
+        try:
+            await set_jail_remove_roles(self.bot, ctx.guild.id, role_ids)
+        except RuntimeError as exc:
+            return await Embeds.error(ctx, str(exc), reply=False)
+
+        lines = [
+            f"✅ {role.mention} will be taken away on `jail` and handed back on `unjail`."
+        ]
+        me = ctx.guild.me
+        if me is not None and role.position >= me.top_role.position:
+            lines.append(
+                "⚠️ That role sits at or above my highest role, so I can't remove "
+                "it yet — move my role above it."
+            )
+        if jail_strip_all(self.bot, ctx.guild.id):
+            lines.append(
+                "-# `jail` currently strips every role anyway; this role is now "
+                "guaranteed to be removed and handed back."
+            )
+        await Embeds.success(ctx, "\n".join(lines), reply=False, delete_after=None)
+
     @commands.command(name="jail", description="Jail a user in the server.")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
@@ -2364,9 +3258,11 @@ class Moderation(commands.Cog, name="Moderation"):
 
         Shared by the ``jail`` command, the honeypot's ``jail`` action and the
         invite-link filter so all three behave identically: strip the member's
-        roles, apply the jail role, persist the case and schedule an automatic
-        release when a duration is given. Returns ``(ok, message)`` where
-        *message* explains the outcome and is safe to show or log.
+        roles (or only the roles the server configured with ``!jailremove`` when
+        "strip all roles" is off), apply the jail role, persist the case and
+        schedule an automatic release when a duration is given. Returns
+        ``(ok, message)`` where *message* explains the outcome and is safe to
+        show or log.
         """
         jail_settings = await self.bot.database.get_jail_settings(guild.id)
         if not jail_settings or not jail_settings.jail_role_id:
@@ -2394,10 +3290,18 @@ class Moderation(commands.Cog, name="Moderation"):
         actor = moderator or self.bot.user
         moderator_id = getattr(actor, "id", None) or self.bot.user.id
 
+        # Which roles come off: every role by default, or only the ones the
+        # server configured with `!jailremove`. Managed roles belong to bots and
+        # integrations and can never be removed, so they are always skipped.
+        extra_role_ids = set(jail_remove_roles(self.bot, guild.id))
+        strip_everything = jail_strip_all(self.bot, guild.id)
         to_remove = [
             r
             for r in member.roles
-            if r != guild.default_role and r != jail_role and not r.managed
+            if r != guild.default_role
+            and r != jail_role
+            and not r.managed
+            and (strip_everything or r.id in extra_role_ids)
         ]
         removed_ids = [r.id for r in to_remove]
 
@@ -5001,6 +5905,21 @@ class Moderation(commands.Cog, name="Moderation"):
             return root.qualified_name in AUDIO_COMMAND_EXEMPTIONS
         return False
 
+    def _station_interface_channel(self, guild_id: int) -> int | None:
+        """The channel the station keeps its one-card interface in, if any."""
+        settings = getattr(self.bot, "dash_settings", None)
+        reader = getattr(settings, "stored", None)
+        if not callable(reader):
+            return None
+        try:
+            value = reader("station_interface", guild_id=int(guild_id))
+        except Exception:
+            return None
+        try:
+            return int(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
     async def handle_antiaudio_check(self, message: discord.Message):
         # Never touch the bot's own audio. The mp3 button mode hands the file
         # over as an ephemeral attachment, and those must survive the filter.
@@ -5020,6 +5939,12 @@ class Moderation(commands.Cog, name="Moderation"):
             raise
 
         if not enabled:
+            return
+
+        # The station's interface channel is where members drop their own MP3s
+        # to have them queued, so the filter stays out of it.
+        interface_id = self._station_interface_channel(message.guild.id)
+        if interface_id is not None and message.channel.id == interface_id:
             return
 
         # The attachment has to survive until the command that consumes it is

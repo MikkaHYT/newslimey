@@ -16,9 +16,10 @@ variables described in :mod:`utils.core.r2` and the bucket becomes the source:
 the listing is indexed once and mirrored to a local manifest so a restart can
 serve ``!project`` instantly, a track is downloaded the first time it is asked
 for and kept in ``.cache/mixtapes``, and each project's ``ZIP/`` archive is
-served as a link to the bucket's public subdomain instead of being uploaded to
-Discord. An archive that is missing from the bucket is built, cached and
-published once, so the whole tracklist is only ever packed a single time.
+packed locally on request, then uploaded only long enough to hand out a link to
+the bucket's public subdomain instead of being uploaded to Discord. The bucket
+copy is deleted again after :data:`ZIP_TTL_SECONDS`, so the local cache is what
+makes a repeat request cheap and the bucket holds no archives between them.
 """
 
 from __future__ import annotations
@@ -38,7 +39,13 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Sequence
 
-from utils.core.r2 import R2Client, R2Config, StoredObject, config_note
+from utils.core.r2 import (
+    R2Client,
+    R2Config,
+    StoredObject,
+    config_note,
+    content_disposition,
+)
 
 logger = logging.getLogger("slimey.mixtapes")
 
@@ -71,6 +78,11 @@ MANIFEST_TTL = 900.0
 
 #: A project archive only needs repacking when the tracklist behind it changes.
 ZIP_SIGNATURE_SUFFIX = ".json"
+
+#: How long a requested archive stays in the bucket. It is packed into the local
+#: cache, uploaded so the card can link to it, and deleted again on this timer,
+#: so no archive sits in the bucket between requests.
+ZIP_TTL_SECONDS = 300
 
 AUDIO_EXTS = frozenset({".mp3", ".m4a", ".wav", ".flac", ".ogg", ".opus"})
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
@@ -145,6 +157,14 @@ def _remote_kind(parts: Sequence[str]) -> str | None:
     if first.upper() == ZIP_DIR_NAME:
         return "zips" if suffix == ".zip" else None
     return None
+
+
+def _is_archive_key(key: str) -> bool:
+    """Whether ``key`` is a project archive: ``<Project>/ZIP/<name>.zip``."""
+    parts = key.split("/")
+    if len(parts) < 2 or not parts[-1].lower().endswith(".zip"):
+        return False
+    return parts[-2].upper() == ZIP_DIR_NAME
 
 
 def _client_from_env() -> R2Client | None:
@@ -339,6 +359,8 @@ class PreparedArchive:
     #: Set when the archive is a link into the bucket rather than a file on the
     #: message, which is how a zip past Discord's upload limit still gets out.
     url: str | None = None
+    #: How long ``url`` stays good for, when the archive is a temporary upload.
+    expires_in: int | None = None
     _tempdir: str | None = None
 
     @property
@@ -416,6 +438,9 @@ class MixtapeLibrary:
         # edited file is re-read instead of served stale.
         self._track_cache: OrderedDict[tuple[str, int, int], TrackInfo] = OrderedDict()
         self._cover_cache: dict[tuple[str, int, int], Path] = {}
+        #: Bucket key -> the timer that will delete that archive. Kept so a
+        #: second request can push the expiry back instead of racing it.
+        self._zip_expiry: dict[str, asyncio.Task[None]] = {}
 
         if self.client is not None:
             # The cached index, if there is one, comes back right away; the
@@ -444,7 +469,15 @@ class MixtapeLibrary:
         return f"Cloudflare R2 `{self.client.config.label}`"
 
     async def close(self) -> None:
-        """Release the bucket connection, if there is one."""
+        """Drop the expiry timers and release the bucket connection.
+
+        Cancelling a timer leaves whatever archive it was counting down in the
+        bucket; the sweep that runs on the next listing
+        (:meth:`_purge_archives`) is what removes it.
+        """
+        for task in self._zip_expiry.values():
+            task.cancel()
+        self._zip_expiry.clear()
         if self.client is not None:
             await self.client.close()
 
@@ -582,6 +615,9 @@ class MixtapeLibrary:
             return len(self.projects)
 
         self.status_note = None
+        # Archives are temporary, so anything already in the bucket when a
+        # fresh listing comes back belongs to an earlier run.
+        await self._purge_archives(objects)
         self._objects = objects
         self._index_remote(objects)
         self._write_manifest()
@@ -680,7 +716,10 @@ class MixtapeLibrary:
                 # A file loose at the bucket root, not inside a project.
                 continue
             kind = _remote_kind(parts[1:])
-            if kind is None:
+            if kind is None or kind == "zips":
+                # Archives only live in the bucket for the few minutes a
+                # request needs them, so one found while indexing is never
+                # treated as the project's download.
                 continue
             grouped.setdefault(parts[0], {"songs": [], "art": [], "zips": []})[
                 kind
@@ -719,15 +758,12 @@ class MixtapeLibrary:
             art.append((path, obj))
 
         artwork, extras = self._pick_remote_artwork(name, art)
-        archive = self._pick_zip(group["zips"])
         return Project(
             name=name,
             path=self.cache_dir / "files" / _safe_part(name),
             songs=songs,
             artwork=artwork,
             extras=extras,
-            zip_key=archive.key if archive is not None else None,
-            zip_size=archive.size if archive is not None else 0,
         )
 
     def _pick_remote_artwork(
@@ -744,13 +780,6 @@ class MixtapeLibrary:
             reverse=True,
         )
         return ranked[0][0], [path for path, _ in ranked[1:]]
-
-    @staticmethod
-    def _pick_zip(zips: list[StoredObject]) -> StoredObject | None:
-        """The project's archive; sorted so the choice is stable."""
-        if not zips:
-            return None
-        return sorted(zips, key=lambda obj: obj.key.lower())[0]
 
     def _cache_path(self, key: str) -> Path:
         """Where the object at ``key`` is (or will be) kept on this machine."""
@@ -815,20 +844,29 @@ class MixtapeLibrary:
     async def project_url(self, project: Project) -> str | None:
         """A shareable link to ``project``'s archive in the bucket.
 
-        ``None`` when the library is a local folder or the bucket has no zip
-        for the project yet — the cue to send people to ``,project`` instead.
-        Nothing is packed or uploaded here, so a lookup stays cheap.
+        ``None`` when the library is a local folder, and always for a bucket
+        library: an archive only goes up for the few minutes a request needs it
+        (see :meth:`project_archive`), so there is none to link to out of the
+        blue. Nothing is packed or uploaded, so a lookup stays cheap.
         """
         if project.zip_key is None:
             return None
         return await self._archive_url(project.zip_key)
 
-    def _remember_zip_key(self, key: str, size: int) -> None:
-        """Fold a freshly uploaded archive into the cached listing."""
-        if any(obj.key == key for obj in self._objects):
+    async def _purge_archives(self, objects: Sequence[StoredObject]) -> None:
+        """Delete archives a previous run left behind in the bucket.
+
+        Each archive deletes itself a few minutes after it is uploaded, so one
+        still there when a listing comes back belongs to a process that died
+        first. Anything with a timer still running is left alone.
+        """
+        if self.client is None:
             return
-        self._objects.append(StoredObject(key=key, size=size))
-        self._write_manifest()
+        for obj in objects:
+            if not _is_archive_key(obj.key) or obj.key in self._zip_expiry:
+                continue
+            if await self.client.delete(obj.key):
+                logger.info("Removed the leftover archive %s", obj.key)
 
     # -- lookups ---------------------------------------------------------
     @property
@@ -1074,50 +1112,84 @@ class MixtapeLibrary:
     async def project_archive(
         self, name: str, songs: Sequence[Song]
     ) -> PreparedArchive:
-        """The project's zip: a bucket link when possible, else a built file.
+        """The project's zip, packed locally and published for a few minutes.
 
-        With R2 configured the answer is the public URL for
-        ``<prefix>/<Project>/ZIP/<project>.zip``, which has no upload limit to
-        worry about. When the bucket has no archive for the project yet, one is
-        built, cached and uploaded once, then linked, so the next press is a
-        plain link lookup.
+        The archive is built into the cache — repacked only when the tracklist
+        behind it changed — then uploaded so the card can link to it, which is
+        how a project past Discord's upload limit still gets out. The bucket
+        copy is temporary: its timer deletes it after :data:`ZIP_TTL_SECONDS`,
+        and a request inside that window reuses the copy already there and
+        restarts the clock. Without a bucket the cached file comes back for
+        Discord to take instead.
         """
-        project = self.get_project(name)
-        if project is not None and project.zip_key is not None:
-            url = await self._archive_url(project.zip_key)
-            if url is not None:
-                return PreparedArchive(
-                    url=url, size=project.zip_size, tracks=project.count
-                )
-
         built = await self.project_zip(name, songs)
-        if (
-            not built.ok
-            or built.path is None
-            or project is None
-            or self.client is None
-        ):
+        if not built.ok or built.path is None:
+            return built
+
+        project = self.get_project(name)
+        if project is None or self.client is None:
             return built
 
         key = self.client.key_for(
             f"{_safe_part(project.name)}/{ZIP_DIR_NAME}/{built.path.name}"
         )
-        try:
-            payload = await asyncio.to_thread(built.path.read_bytes)
-        except OSError:
-            logger.exception("Could not read the archive for %s", name)
-            return built
-
-        if not await self.client.put(key, payload, content_type="application/zip"):
-            return built
-
-        project.zip_key = key
-        project.zip_size = built.size
-        self._remember_zip_key(key, built.size)
-        url = await self._archive_url(key)
+        url = await self._publish_archive(key, built.path, built.size)
         if url is None:
             return built
-        return PreparedArchive(url=url, size=built.size, tracks=built.tracks)
+
+        self._schedule_expiry(key)
+        return PreparedArchive(
+            url=url,
+            size=built.size,
+            tracks=built.tracks,
+            expires_in=ZIP_TTL_SECONDS,
+        )
+
+    async def _publish_archive(self, key: str, path: Path, size: int) -> str | None:
+        """Upload ``path`` to ``key`` unless an identical copy is already up.
+
+        A request that lands while the previous copy is still counting down
+        skips the upload and only restarts the timer, so pressing the button
+        twice doesn't push the same hundreds of megabytes again.
+        """
+        assert self.client is not None
+        existing = await self.client.head(key)
+        if existing is None or existing.size != size:
+            try:
+                payload = await asyncio.to_thread(path.read_bytes)
+            except OSError:
+                logger.exception("Could not read the archive %s", path)
+                return None
+            if not await self.client.put(
+                key,
+                payload,
+                content_type="application/zip",
+                content_disposition=content_disposition(path.name),
+            ):
+                return None
+        return await self._archive_url(key)
+
+    def _schedule_expiry(self, key: str) -> None:
+        """(Re)start the timer that takes ``key`` back out of the bucket."""
+        previous = self._zip_expiry.pop(key, None)
+        if previous is not None:
+            previous.cancel()
+        task = asyncio.create_task(self._expire_archive(key))
+        self._zip_expiry[key] = task
+
+        def forget(finished: asyncio.Task[None]) -> None:
+            if self._zip_expiry.get(key) is finished:
+                self._zip_expiry.pop(key, None)
+
+        task.add_done_callback(forget)
+
+    async def _expire_archive(self, key: str) -> None:
+        """Delete ``key`` once its :data:`ZIP_TTL_SECONDS` are up."""
+        await asyncio.sleep(ZIP_TTL_SECONDS)
+        if self.client is None:
+            return
+        if await self.client.delete(key):
+            logger.info("Deleted the archive %s after %ss", key, ZIP_TTL_SECONDS)
 
     async def _archive_url(self, key: str) -> str | None:
         """A link to ``key``: the bucket's domain, or a presigned URL."""

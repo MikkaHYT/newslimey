@@ -185,6 +185,104 @@ def clean_match_key(value: str) -> str:
     return re.sub(r"\s+", " ", value).strip().lower()
 
 
+#: Words that can sit around a song title in an instrumental's name without
+#: making it a different song ("Lucid Dreams OG", "Lucid Dreams Instrumental 1").
+INSTRUMENTAL_VARIANT_WORDS = frozenset({
+    "og", "original", "inst", "instrumental", "instrumentals", "beat", "beats",
+    "prod", "reprod", "remake", "version", "ver", "demo", "unreleased",
+    "leaked", "leak", "stem", "stems", "acapella", "acappella", "vocals",
+    "clean", "dirty", "master", "mastered", "session", "sessions", "edit",
+    "rough", "mix", "final", "alt", "alternate", "alternative", "ref",
+    "reference", "new", "old", "remix", "extended", "sped", "slowed",
+    "official", "audio", "cdq", "ld",
+})
+
+
+#: Words that mark a song's metadata as leaked / surfaced rather than released.
+LEAK_HINTS = ("leak", "unreleased", "surfaced", "preview", "snippet")
+
+
+def _variant_only(words: set[str]) -> bool:
+    """Whether every word in ``words`` is a harmless variant marker."""
+    return all(
+        word in INSTRUMENTAL_VARIANT_WORDS
+        or word.isdigit()
+        or re.fullmatch(r"v\d+", word)
+        for word in words
+    )
+
+
+def match_song_title(clean_name: str, target_keys: set[str]) -> float:
+    """How confidently ``clean_name`` names the same song as one of the keys.
+
+    ``0.0`` means a different song, which is the point: an instrumental is only
+    offered for a song whose title it actually carries. Matching used to accept
+    any shared substring, so a folder for "Switch It Up" could answer a search
+    for "Switch" and look like the wrong beat had been linked.
+    """
+    if not clean_name or not target_keys:
+        return 0.0
+
+    name_tokens = set(clean_name.split())
+    best = 0.0
+    for key in target_keys:
+        if not key:
+            continue
+        if clean_name == key:
+            return 1.0
+
+        key_tokens = set(key.split())
+        if not key_tokens:
+            continue
+        # The title itself, with nothing but variant markers around it.
+        if key_tokens <= name_tokens and _variant_only(name_tokens - key_tokens):
+            best = max(best, 0.95)
+            continue
+
+        # Typo/punctuation-level differences only, and only when the strings are
+        # close enough that a shared word cannot pass as a match.
+        ratio = difflib.SequenceMatcher(None, key, clean_name).ratio()
+        if ratio >= 0.9 and abs(len(key) - len(clean_name)) <= max(3, len(key) // 5):
+            best = max(best, ratio * 0.9)
+    return best
+
+
+def instrumental_gap_note(song: Any) -> str:
+    """Why the card has no file to offer, in the user's terms.
+
+    A leaked instrumental often isn't in the API's file library at all, which is
+    worth saying — otherwise "no matching file" reads as if the wrong song had
+    been picked.
+    """
+    listed = song_list(
+        song,
+        "instrumental_names", "instrumentalNames",
+        "instrumentals", "instrumental",
+        "instrumental_files", "instrumentalFiles",
+    )
+    has_listed = bool(listed) and listed != "N/A"
+
+    category = display(
+        unwrap_named(
+            first_value(
+                song,
+                "category", "category_name", "categoryName",
+                "status", "leak_type",
+            )
+        )
+    ).lower()
+    surfaced = get_surfaced(song)
+    looks_leaked = surfaced not in ("", "N/A") or any(
+        hint in category for hint in LEAK_HINTS
+    )
+
+    if has_listed:
+        return "-# ❌ *This instrumental is leaked, but it isn't available on juicewrldapi yet.*"
+    if looks_leaked:
+        return "-# ❌ *This song is leaked, but no instrumental for it is on juicewrldapi yet.*"
+    return "-# ❌ *No matching instrumental file found in the library.*"
+
+
 def clean_meta_text(value: str) -> str:
     value = value.strip()
     value = re.sub(
@@ -467,8 +565,6 @@ def build_instrumental_details(
         lines = [f"Instrumental: {f.get('name', 'Audio')}" for f in files[:3]]
         if lines:
             fields.append(f"**Available Files**\n" + "\n".join(lines))
-    else:
-        fields.append("-# ❌ *No matching instrumental file found in the library.*")
 
     additional_info = song_text(
         song,
@@ -517,11 +613,17 @@ class InstrumentalFileSelect(discord.ui.Select):
         selected_index: int = 0,
         bot: Any = None,
         guild_id: int | None = None,
+        author_id: int | None = None,
+        expanded: bool = False,
     ) -> None:
         self.song = song
         self.files = files
         self.bot = bot
         self.guild_id = guild_id
+        # Carried into the rebuilt card so picking another file keeps both the
+        # card's owner and whether its metadata block is open.
+        self.author_id = author_id
+        self.expanded = expanded
 
         options: list[discord.SelectOption] = []
         for idx, item in enumerate(files[:25]):
@@ -566,11 +668,20 @@ class InstrumentalFileSelect(discord.ui.Select):
             selected_index=selected_idx,
             bot=self.bot,
             guild_id=self.guild_id,
+            author_id=self.author_id,
+            expanded=self.expanded,
         )
         await interaction.response.edit_message(view=view)
 
 
 class InstrumentalView(discord.ui.LayoutView):
+    """The instrumental card.
+
+    Shaped like the ``!leak`` card: the header always shows, while the metadata
+    block stays collapsed behind an **Info** button until it is pressed, and
+    pressing it again hides the block once more.
+    """
+
     def __init__(
         self,
         song: Any,
@@ -580,10 +691,20 @@ class InstrumentalView(discord.ui.LayoutView):
         timeout: int = VIEW_TIMEOUT,
         bot: Any = None,
         guild_id: int | None = None,
+        author_id: int | None = None,
+        expanded: bool = False,
     ) -> None:
         super().__init__(timeout=timeout)
+        self.song = song
+        self.files = files or []
+        self.selected_index = selected_index
+        self.bot = bot
+        self.guild_id = guild_id
+        # The Info button belongs to whoever the card was posted for.
+        self.author_id = author_id
+        self.expanded = expanded
 
-        files = files or []
+        files = self.files
         cover = get_cover_url(song)
         active_file = files[selected_index] if files and 0 <= selected_index < len(files) else None
 
@@ -602,11 +723,21 @@ class InstrumentalView(discord.ui.LayoutView):
 
         container.add_item(small_separator())
 
-        details_text = build_instrumental_details(song, files=files, active_file=active_file)
-        if details_text:
-            container.add_item(text_display(details_text))
+        # A song with no file gets its explanation on the short card: hiding it
+        # behind the Info button made an empty result look like a loading card.
+        if not files:
+            container.add_item(text_display(instrumental_gap_note(song)))
+            container.add_item(small_separator())
 
-        action_rows: list[discord.ui.ActionRow | InstrumentalFileSelect] = []
+        # Everything past the header is metadata, and it only shows once the
+        # Info button has been pressed so the card stays short by default.
+        if self.expanded:
+            details_text = build_instrumental_details(song, files=files, active_file=active_file)
+            if details_text:
+                container.add_item(text_display(details_text))
+                container.add_item(small_separator())
+
+        row = discord.ui.ActionRow()
 
         if active_file:
             download_button = mp3_buttons.make_download_button(
@@ -620,28 +751,54 @@ class InstrumentalView(discord.ui.LayoutView):
                 ),
             )
             if download_button:
-                action_rows.append(discord.ui.ActionRow(download_button))
+                row.add_item(download_button)
+
+        info_button = discord.ui.Button(
+            label="Info",
+            emoji="⬆️" if self.expanded else "⬇️",
+            style=discord.ButtonStyle.secondary,
+        )
+        info_button.callback = self._on_info
+        row.add_item(info_button)
+        container.add_item(row)
 
         if len(files) > 1:
-            action_rows.append(
-                InstrumentalFileSelect(
-                    song=song,
-                    files=files,
-                    selected_index=selected_index,
-                    bot=bot,
-                    guild_id=guild_id,
+            container.add_item(
+                discord.ui.ActionRow(
+                    InstrumentalFileSelect(
+                        song=song,
+                        files=files,
+                        selected_index=selected_index,
+                        bot=bot,
+                        guild_id=guild_id,
+                        author_id=author_id,
+                        expanded=self.expanded,
+                    )
                 )
             )
 
-        if action_rows:
-            container.add_item(small_separator())
-            for row in action_rows:
-                if isinstance(row, discord.ui.ActionRow):
-                    container.add_item(row)
-                else:
-                    container.add_item(discord.ui.ActionRow(row))
-
         self.add_item(container)
+
+    async def _on_info(self, interaction: discord.Interaction) -> None:
+        """Expand or collapse the card's metadata block in place."""
+        if self.author_id is not None and interaction.user.id != self.author_id:
+            await interaction.response.send_message(
+                "❌ Only the person who ran the command can use this button.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.edit_message(
+            view=InstrumentalView(
+                self.song,
+                files=self.files,
+                selected_index=self.selected_index,
+                bot=self.bot,
+                guild_id=self.guild_id,
+                author_id=self.author_id,
+                expanded=not self.expanded,
+            )
+        )
 
 
 class InstrumentalSongSelect(discord.ui.Select):
@@ -687,7 +844,7 @@ class InstrumentalSongSelect(discord.ui.Select):
 
         try:
             view = await self.cog.resolve_song_view(
-                chosen, guild_id=interaction.guild_id
+                chosen, guild_id=interaction.guild_id, author_id=self.author_id
             )
             await interaction.edit_original_response(view=view)
         except discord.HTTPException:
@@ -858,73 +1015,49 @@ class InstrumentalAPI:
     ) -> list[dict[str, Any]]:
         await self._ensure_instrumental_index()
 
-        target_keys = {clean_match_key(title)}
+        target_keys = {key for key in (clean_match_key(title),) if key}
         if alt_titles:
             for alt in alt_titles:
-                k = clean_match_key(alt)
-                if k:
-                    target_keys.add(k)
+                key = clean_match_key(alt)
+                if key:
+                    target_keys.add(key)
+        if not target_keys:
+            return []
 
-        matched_folder: Optional[dict[str, Any]] = None
-        best_folder_score = 0.0
-
+        # Only a folder naming *this* song counts. The old matching took any
+        # shared substring, which is how one track's beat could answer another
+        # track's command; now the title has to be the whole name, or the whole
+        # name minus a variant word ("og", "instrumental", a number...).
+        best_folder: Optional[dict[str, Any]] = None
+        best_score = 0.0
         for folder in self._song_folders:
-            folder_name = folder.get("name", "")
-            clean_folder = clean_match_key(folder_name)
+            score = match_song_title(clean_match_key(folder.get("name", "")), target_keys)
+            if score <= 0.0:
+                continue
+            if era_hint and era_hint.casefold() in str(folder.get("era", "")).casefold():
+                # Same title in two eras: the one matching the song wins.
+                score += 0.06
+            if score > best_score:
+                best_score = score
+                best_folder = folder
 
-            if clean_folder in target_keys:
-                if era_hint and era_hint.lower() in folder.get("era", "").lower():
-                    matched_folder = folder
-                    break
-                if not matched_folder:
-                    matched_folder = folder
-
-            for k in target_keys:
-                if len(k) >= 4 and (k in clean_folder or clean_folder in k):
-                    if not matched_folder:
-                        matched_folder = folder
-                    break
-
-            for k in target_keys:
-                score = difflib.SequenceMatcher(None, k, clean_folder).ratio()
-                if era_hint and era_hint.lower() in folder.get("era", "").lower():
-                    score += 0.15
-                if score > best_folder_score:
-                    best_folder_score = score
-                    if score >= 0.70:
-                        matched_folder = folder
-
-        if matched_folder and matched_folder.get("path"):
-            files = await self.fetch_folder_files(matched_folder["path"])
+        if best_folder and best_folder.get("path"):
+            files = await self.fetch_folder_files(best_folder["path"])
             if files:
                 return files
 
         matched_files: list[dict[str, Any]] = []
         for file in self._direct_files:
-            file_name = file.get("name", "")
-            clean_file = clean_match_key(file_name)
-
-            is_match = clean_file in target_keys
-            if not is_match:
-                for k in target_keys:
-                    if len(k) >= 4 and (k in clean_file or clean_file in k):
-                        is_match = True
-                        break
-
-            if not is_match:
-                for k in target_keys:
-                    score = difflib.SequenceMatcher(None, k, clean_file).ratio()
-                    if score >= 0.75:
-                        is_match = True
-                        break
-
-            if is_match and file.get("path"):
-                matched_files.append({
-                    "name": file_name,
-                    "path": file["path"],
-                    "size_human": file.get("size_human", ""),
-                    "download": make_download_url(file["path"]),
-                })
+            if not file.get("path"):
+                continue
+            if match_song_title(clean_match_key(file.get("name", "")), target_keys) <= 0.0:
+                continue
+            matched_files.append({
+                "name": file.get("name", ""),
+                "path": file["path"],
+                "size_human": file.get("size_human", ""),
+                "download": make_download_url(file["path"]),
+            })
 
         return matched_files
 
@@ -964,7 +1097,11 @@ class Instrumentals(commands.Cog):
         asyncio.create_task(self.api.close())
 
     async def resolve_song_view(
-        self, song: dict, *, guild_id: int | None = None
+        self,
+        song: dict,
+        *,
+        guild_id: int | None = None,
+        author_id: int | None = None,
     ) -> InstrumentalView:
         song_id = first_value(
             song,
@@ -995,7 +1132,12 @@ class Instrumentals(commands.Cog):
 
         files = await self.api.find_instrumentals_for_song(title, alt_titles=alt_titles, era_hint=era_hint)
         return InstrumentalView(
-            song, files=files, selected_index=0, bot=self.bot, guild_id=guild_id
+            song,
+            files=files,
+            selected_index=0,
+            bot=self.bot,
+            guild_id=guild_id,
+            author_id=author_id,
         )
 
     @commands.command(name="instrumental", aliases=["inst", "instrumentals", "beat"])
@@ -1037,6 +1179,7 @@ class Instrumentals(commands.Cog):
                 selected_index=0,
                 bot=self.bot,
                 guild_id=ctx.guild.id if ctx.guild else None,
+                author_id=ctx.author.id,
             )
             await searching_msg.edit(view=view)
             return
@@ -1055,7 +1198,9 @@ class Instrumentals(commands.Cog):
             song = exact_match or results[0]
             try:
                 view = await self.resolve_song_view(
-                    song, guild_id=ctx.guild.id if ctx.guild else None
+                    song,
+                    guild_id=ctx.guild.id if ctx.guild else None,
+                    author_id=ctx.author.id,
                 )
                 await searching_msg.edit(view=view)
             except discord.HTTPException:

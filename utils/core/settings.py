@@ -45,6 +45,11 @@ DEFAULT_ROLE_KEY = "default_role"
 #: the application's own team members. Managed with `!admin allow` / `!admin deny`.
 BOT_ADMINS_KEY = "bot_admins"
 
+#: Bot-wide: user IDs allowed to run `!crashadmin` without being a bot admin.
+#: A separate list on purpose, so the grant covers the crash panel only.
+#: Managed with `!admin crashadmin add|remove`.
+CRASH_ADMINS_KEY = "crash_admins"
+
 #: Bot-wide: guild ids whose commands are kept out of the developer-channel
 #: command log, as a JSON list of ids. Missing or empty means every server is
 #: logged, which is the default. Managed with `!admin logs exclude|include`.
@@ -75,6 +80,19 @@ MEMBER_GATING_LEAVE_EMBED_KEY = "member_gating_leave_embed"
 #: Per-server: whether this server keeps its own economy instead of sharing the
 #: bot-wide one. Missing means OFF (managed with `!guildeconomy on|off`).
 GUILD_ECONOMY_KEY = "guild_economy"
+
+#: Per-server (or bot-wide): interest charged on new loans, as a fraction
+#: (``0.10`` = 10%). Missing means the built-in default. Managed with
+#: `!loan admin setdefault`.
+LOAN_DEFAULT_RATE_KEY = "loan_default_rate"
+
+#: Per-server (or bot-wide): days a new loan gets before it turns overdue.
+#: Missing means the built-in default (7). Managed with `!loan admin setterm`.
+LOAN_DEFAULT_TERM_KEY = "loan_default_term_days"
+
+#: Per-server (or bot-wide): whether members may take out new loans. Missing
+#: means ON. Managed with `!loan admin toggle`.
+LOAN_ENABLED_KEY = "loan_enabled"
 
 #: Per-server: the channel where every message is sent to the AI with no prefix.
 #: Set with `!aichannel <channel>`.

@@ -5,7 +5,7 @@ from sqlalchemy import delete, exists
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy import func
 from typing import List, Optional, Tuple
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import hashlib
 import time
 import secrets
@@ -371,7 +371,7 @@ class InventoryMixin(BaseManager):
                     Item.rarity,
                     Item.targetable,
                     func.min(Item.id).label("id"),
-                    func.count(Item.id).label("qty"),
+                    func.sum(Item.quantity).label("qty"),
                 )
                 .where(Item.user_id == user_id)
                 .group_by(
@@ -1019,26 +1019,28 @@ class InventoryMixin(BaseManager):
                 if not shop_item.unlimited:
                     shop_item.quantity -= quantity
 
-                for _ in range(quantity):
-                    new_inventory_item = Item(
-                        user_id=user_id,
-                        name=shop_item.name,
-                        serial_number=await self.generate_item_serial_number(),
-                        description=shop_item.description,
-                        quantity=1,
-                        item_type=shop_item.item_type,
-                        category=shop_item.category,
-                        rarity=shop_item.rarity,
-                        effect=shop_item.effect,
-                        effect_value=shop_item.effect_value,
-                        effect_duration=shop_item.effect_duration,
-                        cooldown_seconds=shop_item.cooldown_seconds,
-                        targetable=shop_item.targetable,
-                        daily_limit=shop_item.daily_limit,
-                        global_daily_limit=shop_item.global_daily_limit,
-                        tradable=shop_item.tradable,
-                    )
-                    session.add(new_inventory_item)
+                # One stacked row rather than one row per copy: a large
+                # quantity used to insert a row per unit, which is how the
+                # items table reached 43M rows and 12 GB.
+                new_inventory_item = Item(
+                    user_id=user_id,
+                    name=shop_item.name,
+                    serial_number=await self.generate_item_serial_number(),
+                    description=shop_item.description,
+                    quantity=quantity,
+                    item_type=shop_item.item_type,
+                    category=shop_item.category,
+                    rarity=shop_item.rarity,
+                    effect=shop_item.effect,
+                    effect_value=shop_item.effect_value,
+                    effect_duration=shop_item.effect_duration,
+                    cooldown_seconds=shop_item.cooldown_seconds,
+                    targetable=shop_item.targetable,
+                    daily_limit=shop_item.daily_limit,
+                    global_daily_limit=shop_item.global_daily_limit,
+                    tradable=shop_item.tradable,
+                )
+                session.add(new_inventory_item)
 
                 # Record purchase for daily limits
                 session.add(
@@ -1484,107 +1486,130 @@ class InventoryMixin(BaseManager):
         raw_user_id = user_id
         await self.ensure_user_identity(user_id)
         user_id = self.econ_hash_user_id(user_id)
+
+        # Read the item and apply its effect through the helpers below, each of
+        # which opens (and writes through) its own session. Holding one write
+        # transaction across those calls made a second connection wait on
+        # SQLite's single writer until its pooled checkout timed out, which is
+        # what stalled `use` and starved the pool for every other command.
+        item = await self.get_user_item(raw_user_id, item_id)
+        if not item:
+            raise ValueError("Item not found in inventory.")
+
+        if item.cooldown_seconds:
+            remaining = await self.get_item_cooldown(raw_user_id, item.name)
+            if remaining > 0:
+                raise ValueError(
+                    f"This item is on cooldown. {remaining} seconds remaining."
+                )
+
+        response = {"message": "", "effect_applied": False}
+
+        # Apply effect based on type
+        effect = item.effect
+        effect_value = item.effect_value
+        effect_duration = item.effect_duration
+        item_name = item.name
+        is_collectible = item.item_type == ItemType.COLLECTIBLE
+
+        if effect == "rob_shield":
+            # The padlock is passive: the next robbery spends it. Using
+            # it here must not burn it for nothing, so this only says
+            # how it works and leaves the item in the inventory.
+            response["message"] = (
+                f"**{item_name}** is a passive shield — it breaks "
+                "automatically the next time someone tries to rob your "
+                "wallet, so there is nothing to activate now."
+            )
+            return response
+
+        if effect == "currency" and effect_value:
+            # Direct currency grant
+            wallet_id = await self.get_wallet_id_for_user(raw_user_id)
+            await self.process_treasury_transaction(
+                wallet_id, Decimal(effect_value), f"Used {item_name}", "standard"
+            )
+            response["message"] = f"You received {effect_value} coins from {item_name}!"
+            response["effect_applied"] = True
+
+        elif effect in (
+            "gambling_multiplier",
+            "luck_boost",
+            "earning_boost",
+            "cooldown_reduction",
+            "rtp_boost",
+            "anti_rob",
+            "anti_bank_rob",
+        ):
+            # Prevent stacking the same effect type on yourself
+            if await self.has_active_effect(raw_user_id, effect):
+                raise ValueError(
+                    f"You already have an active `{effect}` effect. "
+                    "Wait for it to expire before using this item again."
+                )
+
+            # Create timed effect
+            if effect_duration:
+                await self.create_active_effect(
+                    user_id=raw_user_id,
+                    effect_type=effect,
+                    effect_value=Decimal(str(effect_value)),
+                    duration_seconds=effect_duration,
+                    source_item_name=item_name,
+                )
+                duration_mins = effect_duration // 60
+                duration_secs = effect_duration % 60
+                duration_str = (
+                    f"{duration_mins}m {duration_secs}s"
+                    if duration_mins
+                    else f"{duration_secs}s"
+                )
+
+                effect_names = {
+                    "gambling_multiplier": f"{effect_value}x gambling multiplier",
+                    "luck_boost": f"{effect_value}x luck boost",
+                    "earning_boost": f"{effect_value}x earning boost",
+                    "cooldown_reduction": (
+                        f"{max(Decimal('0'), (Decimal('1') - Decimal(str(effect_value))) * 100):.0f}%"
+                        " cooldown reduction"
+                    ),
+                    "rtp_boost": f"{effect_value}% RTP boost",
+                    "anti_rob": "Anti-Rob aura",
+                    "anti_bank_rob": "Anti-Bank-Rob aura",
+                }
+                response[
+                    "message"
+                ] = f"Activated {effect_names.get(effect, effect)} for {duration_str}!"
+                response["effect_applied"] = True
+            else:
+                response[
+                    "message"
+                ] = f"Used {item_name} but no duration was specified."
+
+        elif is_collectible:
+            response["message"] = f"You are showcasing your collectible {item_name}."
+        else:
+            response["message"] = f"You used {item_name}."
+
+        # Set cooldown if applicable
+        if item.cooldown_seconds and not is_collectible:
+            await self.set_item_cooldown(raw_user_id, item_name, item.cooldown_seconds)
+            response["cooldown_seconds"] = item.cooldown_seconds
+
+        # Handle quantity/durability/uses reduction in a short transaction of
+        # its own, re-reading the row so a use that lost a race cannot consume
+        # an item that is already gone.
         async with self.async_sessionmaker() as session:
             async with session.begin():
-                result = await session.execute(
-                    select(Item).where(Item.user_id == user_id, Item.id == item_id)
-                )
-                item = result.scalar_one_or_none()
-                if not item:
+                item = (
+                    await session.execute(
+                        select(Item).where(
+                            Item.user_id == user_id, Item.id == item_id
+                        )
+                    )
+                ).scalar_one_or_none()
+                if item is None:
                     raise ValueError("Item not found in inventory.")
-
-                # Check cooldown
-                if item.cooldown_seconds:
-                    remaining = await self.get_item_cooldown(raw_user_id, item.name)
-                    if remaining > 0:
-                        raise ValueError(
-                            f"This item is on cooldown. {remaining} seconds remaining."
-                        )
-
-                response = {"message": "", "effect_applied": False}
-
-                # Apply effect based on type
-                effect = item.effect
-                effect_value = item.effect_value
-                effect_duration = item.effect_duration
-
-                if effect == "currency" and effect_value:
-                    # Direct currency grant
-                    wallet_id = await self.get_wallet_id_for_user(raw_user_id)
-                    await self.process_treasury_transaction(
-                        wallet_id, Decimal(effect_value), f"Used {item.name}", "standard"
-                    )
-                    response[
-                        "message"
-                    ] = f"You received {effect_value} coins from {item.name}!"
-                    response["effect_applied"] = True
-
-                elif effect in (
-                    "gambling_multiplier",
-                    "luck_boost",
-                    "earning_boost",
-                    "cooldown_reduction",
-                    "rtp_boost",
-                    "anti_rob",
-                    "anti_bank_rob",
-                ):
-                    # Prevent stacking the same effect type on yourself
-                    if await self.has_active_effect(raw_user_id, effect):
-                        raise ValueError(
-                            f"You already have an active `{effect}` effect. "
-                            "Wait for it to expire before using this item again."
-                        )
-
-                    # Create timed effect
-                    if effect_duration:
-                        await self.create_active_effect(
-                            user_id=raw_user_id,
-                            effect_type=effect,
-                            effect_value=Decimal(str(effect_value)),
-                            duration_seconds=effect_duration,
-                            source_item_name=item.name,
-                        )
-                        duration_mins = effect_duration // 60
-                        duration_secs = effect_duration % 60
-                        duration_str = (
-                            f"{duration_mins}m {duration_secs}s"
-                            if duration_mins
-                            else f"{duration_secs}s"
-                        )
-
-                        effect_names = {
-                            "gambling_multiplier": f"{effect_value}x gambling multiplier",
-                            "luck_boost": f"{effect_value}x luck boost",
-                            "earning_boost": f"{effect_value}x earning boost",
-                            "cooldown_reduction": f"{effect_value}% cooldown reduction",
-                            "rtp_boost": f"{effect_value}% RTP boost",
-                            "anti_rob": "Anti-Rob aura",
-                            "anti_bank_rob": "Anti-Bank-Rob aura",
-                        }
-                        response[
-                            "message"
-                        ] = f"Activated {effect_names.get(effect, effect)} for {duration_str}!"
-                        response["effect_applied"] = True
-                    else:
-                        response[
-                            "message"
-                        ] = f"Used {item.name} but no duration was specified."
-
-                elif item.item_type == ItemType.COLLECTIBLE:
-                    response[
-                        "message"
-                    ] = f"You are showcasing your collectible {item.name}."
-                else:
-                    response["message"] = f"You used {item.name}."
-
-                # Set cooldown if applicable
-                if item.cooldown_seconds and item.item_type != ItemType.COLLECTIBLE:
-                    await self.set_item_cooldown(
-                        raw_user_id, item.name, item.cooldown_seconds
-                    )
-                    response["cooldown_seconds"] = item.cooldown_seconds
-
-                # Handle quantity/durability/uses reduction
                 if item.item_type in (
                     ItemType.CONSUMABLE,
                     ItemType.DEFENSIVE,
@@ -1594,7 +1619,7 @@ class InventoryMixin(BaseManager):
                 elif item.item_type == ItemType.REDEEMABLE:
                     await session.delete(item)
 
-                return response
+        return response
 
     async def place_bounty(
         self, issuer_id: int, target_id: int, reward: Decimal
@@ -2278,7 +2303,23 @@ class InventoryMixin(BaseManager):
 
         created = 0
         repriced = 0
+        synced = 0
         skipped = 0
+
+        def matches(current, wanted) -> bool:
+            """Compare a stored column with the catalogue value.
+
+            Numeric columns come back as ``Decimal`` while the catalogue uses
+            ints and floats, so comparing those through ``str`` keeps a value
+            that is already correct from being rewritten on every seed.
+            """
+            if isinstance(wanted, (int, float)) and not isinstance(wanted, bool):
+                try:
+                    return Decimal(str(current)) == Decimal(str(wanted))
+                except (InvalidOperation, TypeError, ValueError):
+                    return False
+            return current == wanted
+
         async with self.async_sessionmaker() as session:
             for data in catalog:
                 result = await session.execute(
@@ -2286,9 +2327,34 @@ class InventoryMixin(BaseManager):
                 )
                 existing = result.scalar_one_or_none()
                 if existing is not None:
+                    metadata_changed = False
                     if existing.price != data["price"]:
                         existing.price = data["price"]
                         repriced += 1
+                    # Keep the row's behaviour in step with the catalogue too.
+                    # A row seeded before an item had an effect would otherwise
+                    # keep selling an item that does nothing when used.
+                    for field in (
+                        "description",
+                        "item_type",
+                        "category",
+                        "rarity",
+                        "effect",
+                        "effect_value",
+                        "effect_duration",
+                        "cooldown_seconds",
+                        "targetable",
+                        "daily_limit",
+                        "global_daily_limit",
+                        "unlimited",
+                    ):
+                        if field not in data:
+                            continue
+                        if not matches(getattr(existing, field), data[field]):
+                            setattr(existing, field, data[field])
+                            metadata_changed = True
+                    if metadata_changed:
+                        synced += 1
                     skipped += 1
                     continue
 
@@ -2297,15 +2363,18 @@ class InventoryMixin(BaseManager):
                 created += 1
             await session.commit()
 
-        if created or repriced:
+        if created or repriced or synced:
             logging.info(
-                "[Shop] Catalog seeded: %d created, %d priced onto the catalogue",
+                "[Shop] Catalog seeded: %d created, %d priced onto the catalogue, "
+                "%d synced to their effect metadata",
                 created,
                 repriced,
+                synced,
             )
         return {
             "created": created,
             "repriced": repriced,
+            "synced": synced,
             "skipped": skipped,
             "total": len(catalog),
         }

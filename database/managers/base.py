@@ -338,17 +338,30 @@ class BaseManager:
 
     def __init__(self, database_url: str):
         # pool_pre_ping validates connections before checkout, which eliminates
-        # most "connection closed unexpectedly" errors. pool_recycle forces old
-        # connections to be replaced, and the connect_args set a sane busy
-        # timeout. This is a local SQLite database, so no asyncpg server settings
-        # or oversized pool are needed.
-        self.engine = create_async_engine(
-            database_url,
-            echo=False,
-            pool_pre_ping=True,
-            pool_recycle=1800,
-            connect_args={"timeout": 30},
-        )
+        # most "connection closed unexpectedly" errors, and pool_recycle forces
+        # old connections to be replaced.
+        engine_kwargs = {
+            "echo": False,
+            "pool_pre_ping": True,
+            "pool_recycle": 1800,
+        }
+        if database_url.startswith("sqlite"):
+            # File-backed SQLite gets SQLAlchemy's AsyncAdaptedQueuePool, whose
+            # defaults (5 pooled + 10 overflow connections, 30s checkout) are
+            # far too small for this bot: background polls, LastFM lookups and
+            # command handlers all compete for the same 15 connections, queue
+            # for half a minute and then fail with "QueuePool limit ...
+            # reached". WAL mode allows many readers alongside the single
+            # writer, so size the pool to the workload and fail a checkout
+            # quickly instead of stalling every command for 30 seconds. The
+            # connect timeout below is SQLite's busy timeout for the writer.
+            engine_kwargs.update(
+                pool_size=25,
+                max_overflow=50,
+                pool_timeout=10,
+                connect_args={"timeout": 30},
+            )
+        self.engine = create_async_engine(database_url, **engine_kwargs)
         # SQLite needs WAL mode and a busy timeout so concurrent reads and writes
         # do not raise "database is locked", and foreign keys are off by default.
         if self.engine.dialect.name == "sqlite":
@@ -476,7 +489,14 @@ class BaseManager:
                     raise
                 if attempt == retries - 1:
                     break
-                delay = min(base_delay * (2**attempt), self._db_retry_max_delay)
+                if isinstance(exc, SATimeoutError):
+                    # A pool checkout timeout is backpressure, not an outage:
+                    # sleeping 1, 2, 4... seconds keeps the pool starved while
+                    # every caller piles up behind it. Give the busy connections
+                    # a moment and retry promptly instead.
+                    delay = min(0.5 * (attempt + 1), 2.0)
+                else:
+                    delay = min(base_delay * (2**attempt), self._db_retry_max_delay)
                 logger.warning(
                     f"Database operation failed (attempt {attempt + 1}/{retries}): {exc}. "
                     f"Retrying in {delay:.1f}s..."
@@ -520,6 +540,7 @@ class BaseManager:
             await self._repair_server_settings_columns()
             await self._repair_command_status_columns()
             await self._repair_friends_guild_scope()
+            await self._ensure_ledger_indexes()
 
         try:
             await self._db_retry(_init, retries=self._db_retry_count, base_delay=2.0)
@@ -567,6 +588,38 @@ class BaseManager:
                     logger.info(f"Repaired enum: {enum_name}")
                 except SQLAlchemyError as e:
                     logger.warning(f"Enum repair for {enum_name} failed: {e}")
+
+    async def _ensure_ledger_indexes(self):
+        """Index the hot lookup columns, once.
+
+        ``transactions`` is the table the economy reads most and the one that
+        grows without bound: balance history filters by sender and recipient,
+        and the supply/volume figures filter by time. With no index on any of
+        those, every such query is a full scan of the whole history, which is
+        why the economy got slower as it got bigger.
+
+        ``items`` matters just as much: every inventory read - including the
+        ``/use`` autocomplete, which has a three-second deadline - filters that
+        table by owner. Without ``ix_items_user_id`` each keystroke scanned the
+        whole 12 GB table, so the picker never answered. ``IF NOT EXISTS``
+        means the first start pays the one-off build and later starts do
+        nothing.
+        """
+        statements = (
+            "CREATE INDEX IF NOT EXISTS ix_transactions_from_user_id "
+            "ON transactions (from_user_id)",
+            "CREATE INDEX IF NOT EXISTS ix_transactions_to_user_id "
+            "ON transactions (to_user_id)",
+            "CREATE INDEX IF NOT EXISTS ix_transactions_timestamp "
+            "ON transactions (timestamp)",
+            "CREATE INDEX IF NOT EXISTS ix_items_user_id ON items (user_id)",
+        )
+        async with self.engine.begin() as conn:
+            for statement in statements:
+                try:
+                    await conn.execute(text(statement))
+                except SQLAlchemyError as e:
+                    logger.warning(f"Ledger index creation failed: {e}")
 
     async def _repair_daily_user_hash_columns(self):
         """

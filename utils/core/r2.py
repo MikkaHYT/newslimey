@@ -36,11 +36,13 @@ import asyncio
 import datetime as dt
 import hashlib
 import hmac
+import json
 import logging
 import os
 import urllib.parse
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from pathlib import Path
 
 import aiohttp
 
@@ -53,6 +55,10 @@ UNSIGNED_PAYLOAD = "UNSIGNED-PAYLOAD"
 DEFAULT_REGION = "auto"
 _XML_NS = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
 
+
+#: Optional second bucket for cached media (covers, snippets), described in
+#: ``altbucket.json`` next to the bot. Keeps the main bucket for audio.
+ALTBUCKET_JSON = Path(__file__).resolve().parent.parent.parent / "altbucket.json"
 
 REQUIRED_ENV = (
     "R2_ACCOUNT_ID",
@@ -87,6 +93,54 @@ def _normalize_bucket(value: str) -> str:
         # so this is the endpoint with nothing to recover from it.
         return ""
     return candidate
+
+
+def alt_config(path: Path | None = None) -> R2Config | None:
+    """The second bucket's config from ``altbucket.json``, or ``None``.
+
+    Covers and snippets are cached media, not audio, so they can live in a
+    bucket of their own. The file holds the account, bucket name and key in
+    plain text; ``public_base_url`` is the bucket's public domain and is what
+    makes an uploaded object linkable.
+    """
+    target = Path(path) if path is not None else ALTBUCKET_JSON
+    try:
+        payload = json.loads(target.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        logger.exception("Could not read %s", target)
+        return None
+    if not isinstance(payload, dict):
+        logger.error("%s should hold a JSON object", target)
+        return None
+
+    account_id = str(payload.get("account_id") or "").strip()
+    access_key_id = str(payload.get("access_key_id") or "").strip()
+    secret_access_key = str(payload.get("secret_access_key") or "").strip()
+    bucket = _normalize_bucket(str(payload.get("bucket") or ""))
+    if not all((account_id, access_key_id, secret_access_key, bucket)):
+        logger.error(
+            "%s is missing account_id, bucket, access_key_id or "
+            "secret_access_key; cached media stays in the main bucket",
+            target,
+        )
+        return None
+
+    try:
+        presign_expiry = int(payload.get("presign_expiry") or 0)
+    except (TypeError, ValueError):
+        presign_expiry = 0
+
+    return R2Config(
+        account_id=account_id,
+        access_key_id=access_key_id,
+        secret_access_key=secret_access_key,
+        bucket=bucket,
+        public_base_url=str(payload.get("public_base_url") or "").rstrip("/"),
+        prefix=str(payload.get("prefix") or "").strip("/"),
+        presign_expiry=presign_expiry or 3600,
+    )
 
 
 def config_note() -> str | None:

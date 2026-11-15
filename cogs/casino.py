@@ -45,6 +45,19 @@ from textwrap import shorten
 logger = logging.getLogger("discord.client")
 
 
+async def crash_admin_check(ctx: commands.Context) -> bool:
+    """Bot owners plus anyone added with `!admin crashadmin add`.
+
+    Deliberately narrower than `!admin allow`: the people on this list get the
+    crash panel and nothing else from the admin toolset.
+    """
+    if ctx.author.id in getattr(ctx.bot, "crash_admin_ids", ()):
+        return True
+    if await ctx.bot.is_owner(ctx.author):
+        return True
+    raise commands.NotOwner("Only crash admins can use the crash panel.")
+
+
 # ---------------------------------------------------------------------------
 # Wheel / Plinko / Baccarat table rules
 # ---------------------------------------------------------------------------
@@ -298,23 +311,33 @@ def baccarat_round(draw) -> dict[str, object]:
 # every game. Coins could be extracted from the Treasury as fast as the player
 # could click, and the auto-rebalancer minted the difference straight back.
 #
-# Both effects now spend from a single budget expressed in *coins*, not ratios.
-# That is the part that matters: a ratio scales with the player's balance, so a
-# whale's bet won 1,000x more from the same 25k item and there was no ceiling to
-# reach. An absolute budget is reached and then simply stops.
+# Both effects spend from a single budget fixed as a *share of the bet*, not a
+# flat number of coins and not the player's whole balance. A flat coin cap made
+# the items worthless as soon as bets outgrew it (250k was no boost at all on a
+# balance-sized bet), while an uncapped ratio let one 3M item win thousands of
+# times more on a whale's bet. Scaling by the stake keeps the item honest at
+# every size while keeping what one activation can add bounded:
 #
 #   * the win multiplier boosts **profit only** - never the stake - and only on
-#     the first ``ITEM_BOOST_STAKE_CAP`` coins of the bet;
+#     the first ``ITEM_BOOST_STAKE_FRACTION`` of the bet;
 #   * a luck save refunds (a share of) the stake, never the potential winnings,
 #     and is never multiplied by the gamble boost;
-#   * one activation can never add more than ``ITEM_BOOST_MAX_GAIN`` in total.
+#   * one activation can never add more than ``ITEM_BOOST_MAX_GAIN_FRACTION``
+#     of the stake in total.
 #
-# Both items stay useful at ordinary stakes and are worth almost nothing on a
-# balance-sized bet. Raise the caps to loosen, lower them (or set either to 0)
-# to tighten; ``LUCK_SAVE_REFUND_RATIO`` at 0 turns the clover into a pure
-# second chance that pays nothing.
-ITEM_BOOST_STAKE_CAP = Decimal("250000")  # bet size the boosts act on
-ITEM_BOOST_MAX_GAIN = Decimal("250000")  # most one activation can add
+# Raise the fractions to loosen, lower them (or set either to 0) to tighten;
+# ``LUCK_SAVE_REFUND_RATIO`` at 0 turns the clover into a pure second chance
+# that pays nothing.
+#
+# The budget is the whole bet, capped at one stake of added coins per
+# activation. The old 10% budget made the boosts effectively invisible: a 1.5x
+# multiplier on an even-money win added just 5% of the bet, so members saw
+# "Gamble x1.50" and no change in their balance. Covering the full bet makes the
+# item match its card (profit is multiplied by the boost) while the one-stake
+# cap still bounds what a single win can print, and a luck save returns the
+# stake instead of paying potential winnings.
+ITEM_BOOST_STAKE_FRACTION = Decimal("1.0")  # share of the bet the boosts act on
+ITEM_BOOST_MAX_GAIN_FRACTION = Decimal("1.0")  # most one activation can add
 LUCK_SAVE_REFUND_RATIO = Decimal("1.0")  # share of that bet a save returns
 
 
@@ -798,35 +821,15 @@ class CrashView(discord.ui.LayoutView):
             self.game_phase = "running"
             await self.update_game_message()
 
-            running_start = discord.utils.utcnow()
-            max_run_seconds = 180
-
             # Crash points <= 1.0 bust immediately — players have no time to cash out.
             await self._crash_players_at_current_multiplier()
 
+            # The round runs until every player is settled (cashed out or
+            # crashed). There used to be a three-minute wall-clock cutoff that
+            # force-crashed everyone still in, which at one tick per second
+            # ended rounds around ~550× and marked players as having hit crash
+            # points far above the multiplier actually reached.
             while len(self.cashed_out | self.crashed_out) < len(self.players):
-                if (discord.utils.utcnow() - running_start).total_seconds() >= max_run_seconds:
-                    for uid in self.players:
-                        if uid not in self.cashed_out and uid not in self.crashed_out:
-                            self.crashed_out[uid] = self.crash_points.get(
-                                uid, self.current_multiplier
-                            )
-                            await self.casino._remove_refund(self.session_id, user_id=uid)
-                            # Process game result for rakeback
-                            await self.casino.process_game_result(uid, "crash", self.players[uid])
-                            pf = self.pf_data.get(uid, {})
-                            await self.casino._record_game_outcome(
-                                uid, "crash", "loss", self.players[uid], pf,
-                                payout_multiplier=Decimal("0"),
-                                payout_amount=Decimal("0"),
-                            )
-                            await self.casino._log_game_event(
-                                self.session_id,
-                                "crash",
-                                {"user_id": uid, "multiplier": str(self.crashed_out[uid])},
-                            )
-                    break
-
                 self.current_multiplier += self.calculate_increment()
 
                 # Admin crash limit: once the multiplier reaches the ceiling,
@@ -911,13 +914,10 @@ class CrashView(discord.ui.LayoutView):
             return Decimal("8.0")
         if m < 500:
             return Decimal("12.0")
-        if m < 1000:
-            return Decimal("15.0")
-        if m < 2000:
-            return Decimal("25.0")
-        if m < 5000:
-            return Decimal("50.0")
-        return Decimal("100.0")
+        # Past 500× a fixed step would take minutes to walk up to a target in
+        # the thousands, so grow proportionally from here instead. That keeps
+        # rounds short enough to actually reach high crash points.
+        return m * Decimal("0.10")
 
     async def update_game_message(self):
         """Update the game message with current state."""
@@ -5712,9 +5712,20 @@ class Casino(commands.Cog):
             stake = Decimal(str(stake))
         except (InvalidOperation, TypeError, ValueError):
             return Decimal("0")
-        if stake <= 0 or ITEM_BOOST_STAKE_CAP <= 0:
+        if stake <= 0 or ITEM_BOOST_STAKE_FRACTION <= 0:
             return Decimal("0")
-        return min(stake, ITEM_BOOST_STAKE_CAP)
+        return AmountUtils.round_currency(stake * ITEM_BOOST_STAKE_FRACTION)
+
+    @staticmethod
+    def _item_gain_cap(stake) -> Decimal:
+        """The most one activation may add: a share of the stake, at any size."""
+        try:
+            amount = Decimal(str(stake))
+        except (InvalidOperation, TypeError, ValueError):
+            return Decimal("0")
+        if amount <= 0 or ITEM_BOOST_MAX_GAIN_FRACTION <= 0:
+            return Decimal("0")
+        return AmountUtils.round_currency(amount * ITEM_BOOST_MAX_GAIN_FRACTION)
 
     def _win_boost_extra(
         self, payout: Decimal, stake, multiplier: Decimal
@@ -5722,8 +5733,9 @@ class Casino(commands.Cog):
         """Extra coins a win multiplier may add: profit only, on capped stake.
 
         The stake is never boosted - only the profit riding on the part of the
-        bet inside ``ITEM_BOOST_STAKE_CAP`` - and the result is capped at
-        ``ITEM_BOOST_MAX_GAIN``. A push or an under-1x return (some Keno rows)
+        bet inside ``ITEM_BOOST_STAKE_FRACTION`` - and the result is capped at
+        ``ITEM_BOOST_MAX_GAIN_FRACTION`` of the stake. A push or an under-1x
+        return (some Keno rows)
         has no profit to boost and is left alone.
         """
         if multiplier <= Decimal("1.0"):
@@ -5736,7 +5748,7 @@ class Casino(commands.Cog):
         if profit <= 0:
             return Decimal("0")
         extra = profit * (covered / stake_amount) * (multiplier - Decimal("1.0"))
-        return min(AmountUtils.round_currency(extra), ITEM_BOOST_MAX_GAIN)
+        return min(AmountUtils.round_currency(extra), self._item_gain_cap(stake))
 
     def _luck_save_refund(self, stake, payout: Decimal) -> Decimal:
         """What a saved loss pays: a share of the covered bet, never a win.
@@ -5749,7 +5761,7 @@ class Casino(commands.Cog):
         if covered <= 0:
             return Decimal("0")
         refund = min(covered * LUCK_SAVE_REFUND_RATIO, Decimal(str(payout)))
-        return min(AmountUtils.round_currency(refund), ITEM_BOOST_MAX_GAIN)
+        return min(AmountUtils.round_currency(refund), self._item_gain_cap(stake))
 
     async def _apply_item_multipliers(
         self,
@@ -9446,7 +9458,7 @@ class Casino(commands.Cog):
             await current_game.update_game_message()
 
     @commands.command(name="crashadmin", hidden=True)
-    @commands.is_owner()
+    @commands.check(crash_admin_check)
     async def crashadmin(
         self, ctx: commands.Context, channel: discord.TextChannel = None
     ):

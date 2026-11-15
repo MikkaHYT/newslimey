@@ -282,8 +282,9 @@ class _PageButton(discord.ui.Button):
 class _ZipButton(discord.ui.Button):
     """Packs the project's whole MP3 folder into one zip on click.
 
-    With a bucket behind the library the answer is a link button to the
-    archive's object instead of a file, so nothing is ever uploaded twice.
+    With a bucket behind the library the answer is a link button to a
+    temporary copy of the archive, which the library deletes again a few
+    minutes later, so nothing is uploaded to Discord.
     """
 
     def __init__(self, view: "MixtapeView") -> None:
@@ -729,10 +730,15 @@ def _archive_layout(title: str, archive: PreparedArchive) -> SimpleLayout:
     accepts on one.
     """
     size = f" · {format_size(archive.size)}" if archive.size else ""
+    expiry = (
+        f" · link expires in {max(1, archive.expires_in // 60)} min"
+        if archive.expires_in
+        else ""
+    )
     container = discord.ui.Container(accent_color=EMBED_COLOR)
     container.add_item(
         discord.ui.TextDisplay(
-            f"📦 **{title}**\n-# {archive.tracks} track(s){size}"
+            f"📦 **{title}**\n-# {archive.tracks} track(s){size}{expiry}"
         )
     )
     link = _button_url(archive.url)

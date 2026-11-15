@@ -270,6 +270,9 @@ class Track:
     #: Set when the song API catalogued this track, which is what lets
     #: :func:`download` fetch it without a YouTube or SoundCloud link.
     api_id: str | None = None
+    #: The Lavalink track this was resolved to, when the station searched the
+    #: node for it. Playback uses it directly, so a replay costs no search.
+    encoded: str | None = None
 
     @property
     def key(self) -> str:
@@ -716,14 +719,18 @@ PLAYBACK_FILTERS: dict[str, tuple[str, str]] = {
 
 
 # -- cobalt ----------------------------------------------------------------
-async def _resolve_cobalt(
-    session: aiohttp.ClientSession, query: str, directory: Path
-) -> Track | None:
-    """Ask a cobalt instance for the audio of ``query``."""
+async def _cobalt_request(
+    session: aiohttp.ClientSession, query: str
+) -> dict[str, Any] | None:
+    """The cobalt instance's answer for ``query``, or ``None``.
+
+    cobalt answers a link with ``tunnel``/``redirect`` and the media URL, or
+    with ``picker`` and one entry per file when a post holds several. The
+    public instance authenticates every request now, so it is skipped when no
+    key is set rather than burning a round trip on a guaranteed 401.
+    """
     if not is_url(query):
         return None
-    # The public instance authenticates every request now; skip it when no key
-    # is set rather than burning a round trip on a guaranteed 401.
     if not COBALT_API_KEY and "api.cobalt.tools" in COBALT_API_URL:
         return None
 
@@ -744,9 +751,32 @@ async def _resolve_cobalt(
         logger.info("cobalt request failed: %s", error)
         return None
 
-    if not isinstance(data, dict) or data.get("status") not in ("tunnel", "redirect"):
+    if not isinstance(data, dict):
+        return None
+    if data.get("status") not in ("tunnel", "redirect", "picker"):
+        return None
+    return data
+
+
+def _cobalt_media_url(data: dict[str, Any]) -> str | None:
+    """The stream inside a cobalt answer — one file, or the first of a picker."""
+    if data.get("status") == "picker":
+        for item in data.get("picker") or []:
+            if isinstance(item, dict) and item.get("url"):
+                return str(item["url"])
         return None
     stream = data.get("url")
+    return str(stream) if stream else None
+
+
+async def _resolve_cobalt(
+    session: aiohttp.ClientSession, query: str, directory: Path
+) -> Track | None:
+    """Ask a cobalt instance for the audio of ``query``."""
+    data = await _cobalt_request(session, query)
+    if data is None:
+        return None
+    stream = _cobalt_media_url(data)
     if not stream:
         return None
 
@@ -761,6 +791,147 @@ async def _resolve_cobalt(
         path=path,
         duration=await probe_duration(path),
     )
+
+
+# -- X / Twitter -----------------------------------------------------------
+#: A post link, in the shapes people paste: ``x.com/user/status/<id>``,
+#: ``twitter.com/i/status/<id>``, the ``/video/1`` suffix X adds when a post's
+#: video is shared, and the ``vxtwitter``/``fxtwitter`` mirrors, which only
+#: rewrite the host of the same post.
+_TWEET_RE = re.compile(
+    r"https?://(?:www\.|mobile\.)?"
+    r"(?:x|twitter|vxtwitter|fxtwitter|fixupx|fixvx)\.com/"
+    r"(?:[^/\s]+/)*status(?:es)?/(\d+)",
+    re.IGNORECASE,
+)
+
+
+def is_tweet_url(text: str) -> bool:
+    """Whether the link is an X/Twitter post, which the node cannot load itself."""
+    return bool(_TWEET_RE.search(text or ""))
+
+
+def _direct_media_url(info: dict[str, Any]) -> str | None:
+    """The URL inside a post's metadata that the node should stream.
+
+    A post carries the same video as a progressive mp4 and as an HLS ladder.
+    The node plays either, but an HLS entry reports no length, which would
+    leave the now-playing card without a play clock, so a progressive file that
+    carries sound is taken first — the smallest one, since only its audio is
+    ever decoded and the picture is thrown away.
+    """
+    formats = [
+        entry
+        for entry in (info.get("formats") or [])
+        if isinstance(entry, dict) and entry.get("url")
+    ]
+    progressive = [
+        entry
+        for entry in formats
+        if str(entry.get("protocol") or "").startswith("http")
+        and "m3u8" not in str(entry.get("url") or "")
+        and entry.get("acodec") != "none"
+    ]
+    progressive.sort(key=lambda entry: entry.get("tbr") or entry.get("abr") or 0)
+    if progressive:
+        return str(progressive[0]["url"])
+    for candidate in [info.get("url"), *(entry.get("url") for entry in formats)]:
+        if candidate:
+            return str(candidate)
+    return None
+
+
+def _tweet_media_sync(url: str) -> tuple[str, str, str, float | None] | None:
+    """yt-dlp's ``(media url, title, artist, duration)`` for one post.
+
+    The extraction runs with the options ``!repost`` uses — the same browser
+    user agent and headers, the same ``YTDLP_COOKIES`` file, the same retry,
+    geo-bypass and timeout settings — because those are what make an X post
+    come back at all. Only the format differs: repost merges video and audio
+    into one file, while here a single stream is needed, so the URL chosen is
+    one the node can open directly.
+    """
+    try:
+        import yt_dlp
+    except Exception:  # pragma: no cover - declared dependency, but stay importable
+        return None
+
+    try:
+        # Imported lazily: the cog pulls in discord, and a lazy import keeps
+        # this module usable (and importable) without a running bot.
+        from cogs.repost import _ydl_options
+
+        options = _ydl_options(False, None)
+    except Exception:  # pragma: no cover - repost unavailable, stay working
+        options = {
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+            "noplaylist": True,
+            "nocheckcertificate": True,
+            "socket_timeout": 30,
+            "retries": 3,
+        }
+    options["format"] = "ba/b[ext=mp4]/b"
+    options["logger"] = _QuietLogger()
+    try:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception as error:
+        if isinstance(error, FileNotFoundError):
+            # The usual cause is a YTDLP_COOKIES path that does not exist (or
+            # has a stray space in it), which every post then fails on.
+            logger.warning(
+                "YTDLP_COOKIES points at a file that is not there (%s); "
+                "posts that need a login will fail until it is fixed.",
+                error.filename or "unset",
+            )
+        else:
+            # A post that needs a login, or one X has taken down, is routine.
+            logger.info("yt-dlp could not read the post %r: %s", url, error)
+        return None
+    entry = _first_entry(info)
+    if not entry:
+        return None
+    media = _direct_media_url(entry)
+    if not media:
+        return None
+    title = str(entry.get("track") or entry.get("title") or _title_from_url(url)).strip()
+    artist = str(entry.get("artist") or entry.get("uploader") or "").strip()
+    # yt-dlp prefixes a post's title with the uploader ("Daichi Yamamoto - 👀");
+    # the card names the artist separately, so the prefix would read twice.
+    if artist and title.startswith(f"{artist} - "):
+        title = title[len(artist) + 3 :].strip()
+    duration = entry.get("duration")
+    return media, title, artist, float(duration) if duration else None
+
+
+async def tweet_media(
+    session: aiohttp.ClientSession, url: str
+) -> tuple[str, str, str, float | None] | None:
+    """``(media url, title, artist, duration)`` behind an X/Twitter post.
+
+    The node has no source for a post link, so the video behind it is fetched
+    the way ``!repost`` fetches it — yt-dlp, with repost's cookie file, user
+    agent and retry settings — and the node is handed the media URL: it
+    streams the file and uses its audio track, ignoring the picture. A
+    configured cobalt instance is the second opinion when yt-dlp comes back
+    empty, since the public API refuses every keyless request.
+    """
+    if not is_tweet_url(url):
+        return None
+
+    result = await asyncio.to_thread(_tweet_media_sync, url)
+    if result is not None:
+        return result
+
+    data = await _cobalt_request(session, url)
+    if data is not None:
+        media = _cobalt_media_url(data)
+        if media:
+            title = Path(str(data.get("filename") or "")).stem or _title_from_url(url)
+            return media, title, "", None
+    return None
 
 
 # -- yt-dlp ----------------------------------------------------------------

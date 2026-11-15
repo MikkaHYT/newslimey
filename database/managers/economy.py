@@ -1646,12 +1646,17 @@ class EconomyMixin(BaseManager):
                 if supply.total_supply is None:
                     supply.total_supply = Decimal("0.00")
 
-                wallet_total_result = await session.execute(
-                    select(func.sum(Wallet.balance)).where(
-                        self._scope_filter(Wallet.user_id)
-                    )
+                # Wallet and bank in one aggregate: this runs on every wallet
+                # write, so the second scan of the same rows is pure overhead.
+                wallet_balances_result = await session.execute(
+                    select(
+                        func.sum(Wallet.balance),
+                        func.sum(Wallet.bank_balance),
+                    ).where(self._scope_filter(Wallet.user_id))
                 )
-                wallet_total = wallet_total_result.scalar() or Decimal("0.00")
+                wallet_total, bank_total = wallet_balances_result.one()
+                wallet_total = wallet_total or Decimal("0.00")
+                bank_total = bank_total or Decimal("0.00")
 
                 cryptocurrency_total_result = await session.execute(
                     select(func.sum(CryptoAsset.amount * CryptoPrice.price))
@@ -1661,13 +1666,6 @@ class EconomyMixin(BaseManager):
                 cryptocurrency_total = cryptocurrency_total_result.scalar() or Decimal(
                     "0.00"
                 )
-
-                bank_total_result = await session.execute(
-                    select(func.sum(Wallet.bank_balance)).where(
-                        self._scope_filter(Wallet.user_id)
-                    )
-                )
-                bank_total = bank_total_result.scalar() or Decimal("0.00")
 
                 circulating_supply = AmountUtils.round_currency(
                     wallet_total + bank_total + cryptocurrency_total
@@ -1956,9 +1954,13 @@ class EconomyMixin(BaseManager):
         - supply.circulating + supply.treasury == supply.total_supply
         Returns True if all checks out, False otherwise.
         """
-        # Use a small tolerance for Decimal comparisons; strict equality is
-        # too sensitive to minute rounding differences and concurrent transactions.
-        TOLERANCE = Decimal("0.01")
+        # SQLite keeps money columns as floats, so a cent-exact comparison only
+        # reports representation noise once the supply passes a float's ~15
+        # significant digits - which this economy is far past. Use a one-cent
+        # floor plus a tiny relative allowance, and repair the stored figures
+        # whenever they agree to that precision.
+        ABSOLUTE_TOLERANCE = Decimal("0.01")
+        RELATIVE_TOLERANCE = Decimal("1e-9")
 
         async with self.async_sessionmaker() as session:
             async with session.begin():
@@ -2005,29 +2007,43 @@ class EconomyMixin(BaseManager):
                 circulating_diff = (
                     actual_circulating - expected_circulating
                 ).copy_abs()
+                circulating_tolerance = max(
+                    ABSOLUTE_TOLERANCE,
+                    AmountUtils.round_currency(
+                        abs(expected_circulating) * RELATIVE_TOLERANCE
+                    ),
+                )
 
                 actual_total = AmountUtils.round_currency(
                     actual_circulating + supply.treasury
                 )
                 expected_total = supply.total_supply
                 total_diff = (actual_total - expected_total).copy_abs()
+                total_tolerance = max(
+                    ABSOLUTE_TOLERANCE,
+                    AmountUtils.round_currency(
+                        abs(expected_total) * RELATIVE_TOLERANCE
+                    ),
+                )
 
                 ok = True
-                if circulating_diff > TOLERANCE:
+                if circulating_diff > circulating_tolerance:
                     logging.error(
-                        "Circulating mismatch: actual=%s, stored=%s, diff=%s",
+                        "Circulating mismatch: actual=%s, stored=%s, diff=%s, tolerance=%s",
                         actual_circulating,
                         expected_circulating,
                         circulating_diff,
+                        circulating_tolerance,
                     )
                     ok = False
 
-                if total_diff > TOLERANCE:
+                if total_diff > total_tolerance:
                     logging.error(
-                        "Total supply mismatch: actual=%s, stored=%s, diff=%s",
+                        "Total supply mismatch: actual=%s, stored=%s, diff=%s, tolerance=%s",
                         actual_total,
                         expected_total,
                         total_diff,
+                        total_tolerance,
                     )
                     ok = False
 
@@ -3654,25 +3670,67 @@ class EconomyMixin(BaseManager):
             )
             return result.scalars().all()
 
+    async def get_open_loan_for_user(self, user_id: int) -> Loan | None:
+        """The user's open loan (active, overdue or defaulted), if any."""
+        loans = await self.get_active_loans_for_user(user_id)
+        return loans[0] if loans else None
+
+    async def get_loans(
+        self,
+        statuses: list[str] | tuple[str, ...] | None = None,
+        limit: int | None = None,
+    ) -> list[Loan]:
+        """Loans in the current economy scope, soonest due first.
+
+        ``statuses`` defaults to every open status (active, overdue,
+        defaulted); pass ``["paid"]`` for settled ones. Used by the staff
+        commands under ``!loan admin``.
+        """
+        wanted = list(statuses or ("active", "overdue", "defaulted"))
+        async with self.async_sessionmaker() as session:
+            query = (
+                select(Loan)
+                .where(Loan.status.in_(wanted), self._scope_filter(Loan.user_id))
+                .order_by(Loan.due_date.asc())
+            )
+            if limit:
+                query = query.limit(int(limit))
+            result = await session.execute(query)
+            return result.scalars().all()
+
     async def update_loan_for_user(
         self,
         user_id: int,
-        new_status: str,
+        new_status: str = None,
         new_principal: Decimal = None,
         new_interest_rate: Decimal = None,
         new_total_repay: Decimal = None,
         new_due_date: datetime = None,
-    ):
+        new_amount_paid: Decimal = None,
+        new_defaulted_date: datetime = None,
+        statuses: tuple[str, ...] = ("active", "overdue", "defaulted"),
+    ) -> dict:
+        """Change a user's open loan in place and return its new state.
+
+        Only one loan per user is open at a time. ``statuses`` decides which
+        statuses count as open; it defaults to active, overdue *and* defaulted
+        so staff can still fix a loan after it has fallen past due. Pass
+        ``new_status`` to close it (``paid``) or mark it (``defaulted``).
+        """
+        await self.ensure_user_identity(user_id)
         user_id = self.econ_hash_user_id(user_id)
         async with self.async_sessionmaker() as session:
             async with session.begin():
                 result = await session.execute(
-                    select(Loan).where(Loan.user_id == user_id, Loan.status == "active")
+                    select(Loan).where(
+                        Loan.user_id == user_id, Loan.status.in_(list(statuses))
+                    )
                 )
                 active_loan = result.scalar_one_or_none()
                 if not active_loan:
                     raise ValueError("No active loan found for user.")
-                active_loan.status = new_status
+                if new_status is not None:
+                    active_loan.status = new_status
                 if new_principal is not None:
                     active_loan.principal = new_principal
                 if new_interest_rate is not None:
@@ -3681,7 +3739,21 @@ class EconomyMixin(BaseManager):
                     active_loan.total_repay = new_total_repay
                 if new_due_date is not None:
                     active_loan.due_date = new_due_date
+                if new_amount_paid is not None:
+                    active_loan.amount_paid = new_amount_paid
+                if new_defaulted_date is not None:
+                    active_loan.defaulted_date = new_defaulted_date
+
+                snapshot = {
+                    "status": active_loan.status,
+                    "principal": Decimal(str(active_loan.principal)),
+                    "interest_rate": Decimal(str(active_loan.interest_rate)),
+                    "total_repay": Decimal(str(active_loan.total_repay)),
+                    "amount_paid": Decimal(str(active_loan.amount_paid)),
+                    "due_date": active_loan.due_date,
+                }
             await session.commit()
+        return snapshot
 
     async def make_loan_payment(
         self, user_id: int, payment_amount: Decimal, notes: str = None

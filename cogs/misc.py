@@ -13,12 +13,15 @@ from timezonefinder import TimezoneFinder
 from utils.misc import MiscUtils
 from utils.core.http_session import borrowed
 from utils.cooldown import unified_cooldown
+from utils.core.drive import DriveConfig
 from utils.embeds import Embeds
 from utils.guardrails import check_slash_guardrails
 from utils.security import resolve_id, resolve_ids
 
 logger = logging.getLogger("discord.client")
 WEATHER_API_KEY = os.getenv("WEATHER_API_KEY")
+#: The bucket folder the drive publishes the Death Race For Dicks tracks in.
+DRFD_FOLDER = "Death-Race-For-Dicks"
 
 class Misc(commands.Cog, name="Misc"):
     def __init__(self, bot: commands.Bot) -> None:
@@ -858,6 +861,50 @@ class Misc(commands.Cog, name="Misc"):
     async def karma(self, ctx: Context, member: discord.Member = None) -> None:
         """Alias for !rep. Karma and reputation are the same score."""
         await self.reputation(ctx, member)
+
+    @commands.command(
+        name="drfd",
+        aliases=["deathracefordicks"],
+        description="Death Race For Dicks, hosted on Slimey Drive.",
+    )
+    @unified_cooldown(5)
+    async def drfd(self, ctx: Context) -> None:
+        """Link the Death Race For Dicks folder on Slimey Drive.
+
+        The tracks live in one published bucket folder, so the drive lists them
+        as a folder of playable mp3s: every song can be streamed or downloaded
+        on its own instead of pulling the whole zip.
+        """
+        config = DriveConfig.from_env()
+        if config is None:
+            await Embeds.error(
+                ctx,
+                "Slimey Drive isn't configured, so there's no folder to link.",
+                reply=False,
+            )
+            return
+
+        # Everything published by the drive sits under `Uploads/`, so the
+        # folder page is that prefix plus the folder's own bucket name.
+        url = f"{config.base_url}/public/Uploads/{DRFD_FOLDER}"
+        card = discord.Embed(
+            title="🎵 Death Race For Dicks",
+            description=(
+                "Every track is in the folder on Slimey Drive — hit play on any "
+                "song, or download the ones you want. No zip needed."
+            ),
+            color=discord.Color.blurple(),
+        )
+        view = discord.ui.View()
+        view.add_item(
+            discord.ui.Button(
+                label="Open on Slimey Drive",
+                emoji="📁",
+                url=url,
+                style=discord.ButtonStyle.link,
+            )
+        )
+        await ctx.reply(embed=card, view=view)
 
     async def change_reputation(
         self, ctx: Context, member: discord.Member, amount: int

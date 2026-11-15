@@ -18,13 +18,26 @@ from utils.amount import AmountUtils
 from utils.cooldown import unified_cooldown
 from utils.guardrails import check_slash_guardrails
 from utils.security import resolve_id, resolve_ids
-from utils.core.settings import GUILD_ECONOMY_KEY
+from utils.core.settings import (
+    GUILD_ECONOMY_KEY,
+    LOAN_DEFAULT_RATE_KEY,
+    LOAN_DEFAULT_TERM_KEY,
+    LOAN_ENABLED_KEY,
+)
+from utils.core.economy_scope import current_scope
 from collections import defaultdict
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal
 from typing import Sequence, List, Any, Optional
 
 logger = logging.getLogger("discord.client")
+
+#: Interest new loans charge, as a fraction of the principal (10%).
+DEFAULT_LOAN_RATE = Decimal("0.10")
+#: Days a new loan gets before it turns overdue.
+DEFAULT_LOAN_TERM_DAYS = 7
+#: Ceiling on an admin-set interest rate, as a fraction (100%).
+MAX_LOAN_RATE = Decimal("1.00")
 
 class DropView(discord.ui.View):
     def __init__(self, bot, inter, amount, drop_author, currency_name, emoji, cog):
@@ -1212,6 +1225,10 @@ class Economy(commands.Cog):
         self.active_players = set()
         self.immune_user_ids = None
         self.roll_history = defaultdict(list)
+        #: Short-lived inventory cache for /use autocomplete. The picker fires
+        #: on every keystroke and Discord drops an autocomplete response after
+        #: three seconds, so it must not wait on the database each time.
+        self._use_autocomplete_cache: dict[int, tuple[float, list[dict]]] = {}
         self.games = [
             "gamble",
             "supergamble",
@@ -1653,8 +1670,12 @@ class Economy(commands.Cog):
                 icon_url=self.utils.get_avatar_url(member),
             )
 
-            wallet_str = f"{self.currency_name} **{await self.short_formatter(wallet_balance)}**"
-            bank_str = f"{self.currency_name} **{await self.short_formatter(bank_balance)}**"
+            # The long formatter, as on ``!economy``: grouped digits and the
+            # magnitude in words. The short form runs out of suffixes past
+            # decillion and drops to a bare digit string at exactly the sizes
+            # this economy has reached.
+            wallet_str = f"{self.currency_name} **{await self.formatter(wallet_balance)}**"
+            bank_str = f"{self.currency_name} **{await self.formatter(bank_balance)}**"
 
             embed.add_field(
                 name="Wallet",
@@ -1773,7 +1794,7 @@ class Economy(commands.Cog):
                 emoji = rank_emojis[idx] if idx < len(rank_emojis) else f"{idx+1}."
 
 
-                lb_str = f"{emoji} **{display_name}** (`{await self.short_formatter(total_balance)}`)"
+                lb_str = f"{emoji} **{display_name}** (`{await self.formatter(total_balance)}`)"
 
                 top_list.append(lb_str)
 
@@ -2978,9 +2999,81 @@ class Economy(commands.Cog):
         embed.set_footer(text="Configured by staff with the !bank charity commands")
         await ctx.reply(embed=embed)
 
+    # ------------------------------------------------------------------
+    # Loan settings helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _format_rate(rate: Decimal) -> str:
+        """``0.125`` -> ``12.5%``, with trailing zeros dropped."""
+        percent = (Decimal(str(rate)) * Decimal("100")).normalize()
+        text = format(percent, "f")
+        if "." in text:
+            text = text.rstrip("0").rstrip(".")
+        return f"{text}%"
+
+    def _loan_settings(self) -> dict:
+        """The loan defaults this economy scope is running with.
+
+        Reads the in-memory settings mirror, so it is cheap enough to call on
+        the borrow path. A server with its own economy keeps its own rate,
+        term and on/off switch; everyone else shares the bot-wide ones.
+        """
+        scope = current_scope()
+        settings = getattr(self.bot, "dash_settings", None)
+        rate = DEFAULT_LOAN_RATE
+        term = DEFAULT_LOAN_TERM_DAYS
+        enabled = True
+        if settings is not None:
+            stored_rate = settings.stored(LOAN_DEFAULT_RATE_KEY, guild_id=scope)
+            if stored_rate is not None:
+                try:
+                    rate = Decimal(str(stored_rate))
+                except (InvalidOperation, TypeError, ValueError):
+                    logger.warning("Ignoring unreadable loan rate %r", stored_rate)
+            stored_term = settings.stored(LOAN_DEFAULT_TERM_KEY, guild_id=scope)
+            if stored_term is not None:
+                try:
+                    term = int(stored_term)
+                except (TypeError, ValueError):
+                    logger.warning("Ignoring unreadable loan term %r", stored_term)
+            enabled = settings.flag(LOAN_ENABLED_KEY, True, guild_id=scope)
+        return {"rate": rate, "term": term, "enabled": enabled}
+
+    async def _parse_loan_rate(
+        self, ctx: commands.Context, value: str
+    ) -> Decimal | None:
+        """Read a percentage (``12`` or ``12%``) as a fraction, or explain why not."""
+        text = str(value).strip().rstrip("%").strip()
+        try:
+            percent = Decimal(text)
+        except (InvalidOperation, ValueError):
+            await Embeds.error(
+                ctx,
+                "Interest rate must be a number, like `12` or `12%`.",
+                delete_after=7,
+                reply=True,
+            )
+            return None
+        if percent < 0 or percent > MAX_LOAN_RATE * 100:
+            await Embeds.error(
+                ctx,
+                "Interest rate must be between `0` and `100` percent.",
+                delete_after=7,
+                reply=True,
+            )
+            return None
+        # The column stores two decimal places, i.e. whole-percent steps.
+        return (percent / Decimal("100")).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+
     @commands.group(name="loan", aliases=["loans"], invoke_without_command=True)
     async def loan(self, ctx: commands.Context, member: Optional[discord.Member] = None):
-        """Group command for managing loans. Defaults to your own loan."""
+        """Group command for managing loans. Defaults to your own loan.
+
+        Staff controls for rates, terms and write-offs live under `!loan admin`.
+        """
         if ctx.invoked_subcommand is None:
             target = member or ctx.author
             active_loan = await self.bot.database.get_active_loans_for_user(target.id)
@@ -3018,7 +3111,9 @@ class Economy(commands.Cog):
                 color=color,
             )
             embed.set_author(name="Loan Status", icon_url=self.utils.get_avatar_url(target))
-            embed.set_footer(text=f"Interest Rate: {loan.interest_rate * 100:.1f}%")
+            embed.set_footer(
+                text=f"Interest Rate: {self._format_rate(Decimal(str(loan.interest_rate)))}"
+            )
             await ctx.reply(embed=embed)
 
     @loan.command(name="take", aliases=["get"], description="Take out a new loan.")
@@ -3032,6 +3127,16 @@ class Economy(commands.Cog):
         current_loan = await self.bot.database.get_active_loans_for_user(user_id)
 
         await self.bot.database.date_check_loans()
+
+        loan_config = self._loan_settings()
+        if not loan_config["enabled"]:
+            await Embeds.error(
+                ctx,
+                "Loans are switched off in this economy right now.",
+                delete_after=7,
+                reply=True,
+            )
+            return
 
         try:
             try:
@@ -3053,7 +3158,7 @@ class Economy(commands.Cog):
             if amount_decimal > treasury:
                 raise ValueError("The treasury does not have enough funds to cover this loan at the moment. Please try a smaller amount or come back later.")
         
-            interest_rate = Decimal("0.10")
+            interest_rate = loan_config["rate"]
 
             total_repay = AmountUtils.round_currency(
                 amount_decimal * (Decimal("1") + interest_rate)
@@ -3066,7 +3171,7 @@ class Economy(commands.Cog):
                 principal=amount_decimal,
                 total_repay=total_repay,
                 interest_rate=interest_rate,
-                due_date=discord.utils.utcnow() + timedelta(days=7),
+                due_date=discord.utils.utcnow() + timedelta(days=loan_config["term"]),
                 status="active",
             )
             color = (
@@ -3081,8 +3186,8 @@ class Economy(commands.Cog):
             await Embeds.custom(
                 ctx,
                 f"You have taken out a loan of {self.currency_name} **{await self.formatter(amount_decimal)}**.\n"
-                f"Total to repay (with 10% interest): {self.currency_name} **{await self.formatter(total_repay)}**.\n"
-                f"Please repay your loan within **7 days** to avoid `penalties.`",
+                f"Total to repay (with {self._format_rate(interest_rate)} interest): {self.currency_name} **{await self.formatter(total_repay)}**.\n"
+                f"Please repay your loan within **{loan_config['term']} days** to avoid `penalties.`",
                 color=color,
                 author={"name": "Loan", "icon_url": self.utils.get_avatar_url(ctx.author)},
                 delete_after=None,
@@ -3158,6 +3263,562 @@ class Economy(commands.Cog):
             )
         except ValueError as e:
             await Embeds.error(ctx, str(e.args[0]), delete_after=5, reply=True)
+
+    # ------------------------------------------------------------------
+    # Loan administration (staff)
+    # ------------------------------------------------------------------
+
+    @loan.group(
+        name="admin",
+        aliases=["manage", "staff"],
+        invoke_without_command=True,
+        description="Staff controls for loan rates, terms and write-offs.",
+    )
+    @commands.check_any(
+        commands.is_owner(), commands.has_permissions(manage_guild=True)
+    )
+    async def loan_admin(self, ctx: commands.Context) -> None:
+        """Staff controls for loans.
+
+        `!loan admin` shows the current defaults and the loan book.
+
+        - `!loan admin list [open|active|overdue|defaulted|paid]`
+        - `!loan admin info @user`
+        - `!loan admin setrate @user 15`
+        - `!loan admin setdue @user 3`
+        - `!loan admin forgive @user`
+        - `!loan admin default @user`
+        - `!loan admin setdefault 12`
+        - `!loan admin setterm 5`
+        - `!loan admin toggle on|off`
+        """
+        if ctx.invoked_subcommand is None:
+            await self._loan_admin_overview(ctx)
+
+    async def _loan_admin_overview(self, ctx: commands.Context) -> None:
+        config = self._loan_settings()
+        loans = await self.bot.database.get_loans()
+        counts = {"active": 0, "overdue": 0, "defaulted": 0}
+        outstanding = Decimal("0.00")
+        for loan in loans:
+            counts[loan.status] = counts.get(loan.status, 0) + 1
+            outstanding += Decimal(str(loan.total_repay)) - Decimal(
+                str(loan.amount_paid)
+            )
+
+        embed = discord.Embed(
+            title="🏦 Loan Administration",
+            description=(
+                "Staff controls for the loan book. "
+                "`!loan admin list` shows every open loan."
+            ),
+            color=discord.Color.blurple(),
+        )
+        embed.add_field(
+            name="New loans",
+            value=(
+                f"Interest: **{self._format_rate(config['rate'])}**\n"
+                f"Term: **{config['term']} days**\n"
+                f"Taking loans: **{'enabled' if config['enabled'] else 'disabled'}**"
+            ),
+            inline=True,
+        )
+        embed.add_field(
+            name="Book",
+            value=(
+                f"Active: **{counts['active']}**\n"
+                f"Overdue: **{counts['overdue']}**\n"
+                f"Defaulted: **{counts['defaulted']}**\n"
+                f"Outstanding: **{self.currency_name} {await self.formatter(outstanding)}**"
+            ),
+            inline=True,
+        )
+        embed.add_field(
+            name="Commands",
+            value=(
+                "`list` · `info @user` · `setrate @user 15` · `setdue @user 3`\n"
+                "`forgive @user` · `default @user` · `setdefault 12`\n"
+                "`setterm 5` · `toggle on|off`"
+            ),
+            inline=False,
+        )
+        embed.set_author(
+            name="Loan Admin Audit", icon_url=ctx.author.display_avatar.url
+        )
+        scope = current_scope()
+        embed.set_footer(
+            text=(
+                "Economy scope: bot-wide"
+                if scope == 0
+                else f"Economy scope: server {scope}"
+            )
+        )
+        await ctx.reply(embed=embed)
+
+    @loan_admin.command(
+        name="list",
+        aliases=["all", "book"],
+        description="Show loans in this economy.",
+    )
+    async def loan_admin_list(
+        self, ctx: commands.Context, status: str = "open"
+    ) -> None:
+        """Show the loan book, optionally filtered by status.
+
+        `open` covers active, overdue and defaulted loans; `paid` shows the
+        settled ones.
+        """
+        status = (status or "open").strip().lower()
+        if status in {"open", "all", "outstanding"}:
+            statuses: tuple[str, ...] = ("active", "overdue", "defaulted")
+            label = "open"
+        elif status in {"active", "overdue", "defaulted", "paid"}:
+            statuses = (status,)
+            label = status
+        else:
+            await Embeds.error(
+                ctx,
+                "Pick `open`, `active`, `overdue`, `defaulted` or `paid`.",
+                delete_after=7,
+                reply=True,
+            )
+            return
+
+        loans = await self.bot.database.get_loans(statuses)
+        if not loans:
+            await Embeds.error(
+                ctx, f"No **{label}** loans right now.", delete_after=7, reply=True
+            )
+            return
+
+        shown = loans[:12]
+        lines = []
+        for loan in shown:
+            raw_uid = await self.bot.database.resolve_user_hash(loan.user_id)
+            member = ctx.guild.get_member(raw_uid) if ctx.guild and raw_uid else None
+            name = (
+                member.display_name
+                if member
+                else (f"`{raw_uid}`" if raw_uid else "unknown")
+            )
+            remaining = Decimal(str(loan.total_repay)) - Decimal(str(loan.amount_paid))
+            due = loan.due_date.strftime("%Y-%m-%d") if loan.due_date else "—"
+            lines.append(
+                f"**{name}** — {self.currency_name} "
+                f"**{await self.formatter(remaining)}** left of "
+                f"{await self.formatter(Decimal(str(loan.total_repay)))} "
+                f"@ {self._format_rate(Decimal(str(loan.interest_rate)))} · "
+                f"`{loan.status}` · due {due}"
+            )
+
+        embed = discord.Embed(
+            title=f"Loan book — {label}",
+            description="\n".join(lines),
+            color=discord.Color.blurple(),
+        )
+        if len(loans) > len(shown):
+            embed.set_footer(text=f"Showing {len(shown)} of {len(loans)} loans.")
+        await ctx.reply(embed=embed)
+
+    @loan_admin.command(
+        name="info",
+        aliases=["show", "view"],
+        description="Show one member's loan in detail.",
+    )
+    async def loan_admin_info(
+        self, ctx: commands.Context, member: discord.Member
+    ) -> None:
+        """Show a member's open loan, its numbers and its recent payments."""
+        loan = await self.bot.database.get_open_loan_for_user(member.id)
+        if loan is None:
+            await Embeds.error(
+                ctx,
+                f"{member.display_name} has no open loan.",
+                delete_after=7,
+                reply=True,
+            )
+            return
+        payments = await self.bot.database.get_loan_payment_history(member.id)
+        await self._loan_admin_card(
+            ctx, member, loan, title="Loan detail", payments=payments[:5]
+        )
+
+    @loan_admin.command(
+        name="setrate",
+        aliases=["rate", "interest"],
+        description="Set the interest rate on one member's loan.",
+    )
+    async def loan_admin_setrate(
+        self, ctx: commands.Context, member: discord.Member, percent: str
+    ) -> None:
+        """Set one loan's rate, e.g. `!loan admin setrate @user 15`.
+
+        The rate is a percentage. The total to repay is recalculated from the
+        principal at the new rate, and anything already paid stays paid.
+        """
+        loan = await self.bot.database.get_open_loan_for_user(member.id)
+        if loan is None:
+            await Embeds.error(
+                ctx,
+                f"{member.display_name} has no open loan.",
+                delete_after=7,
+                reply=True,
+            )
+            return
+
+        rate = await self._parse_loan_rate(ctx, percent)
+        if rate is None:
+            return
+
+        principal = Decimal(str(loan.principal))
+        paid = Decimal(str(loan.amount_paid))
+        total_repay = AmountUtils.round_currency(
+            principal * (Decimal("1") + rate)
+        )
+        total_repay = max(total_repay, paid)
+        try:
+            snapshot = await self.bot.database.update_loan_for_user(
+                member.id,
+                new_interest_rate=rate,
+                new_total_repay=total_repay,
+            )
+        except ValueError as e:
+            await Embeds.error(ctx, str(e), delete_after=7, reply=True)
+            return
+
+        await self._loan_admin_card(
+            ctx,
+            member,
+            snapshot,
+            title="Interest rate updated",
+            note=(
+                f"Rate is now **{self._format_rate(rate)}** "
+                f"(was **{self._format_rate(Decimal(str(loan.interest_rate)))}**). "
+                "Total to repay was recalculated from the principal."
+            ),
+        )
+
+    @loan_admin.command(
+        name="setdue",
+        aliases=["extend", "due"],
+        description="Give one member's loan more days.",
+    )
+    async def loan_admin_setdue(
+        self, ctx: commands.Context, member: discord.Member, days: int
+    ) -> None:
+        """Move a loan's due date to ``days`` from now, keeping its status."""
+        if days < 1 or days > 365:
+            await Embeds.error(
+                ctx, "Days must be between 1 and 365.", delete_after=7, reply=True
+            )
+            return
+
+        new_due = discord.utils.utcnow() + timedelta(days=days)
+        try:
+            snapshot = await self.bot.database.update_loan_for_user(
+                member.id, new_due_date=new_due
+            )
+        except ValueError as e:
+            await Embeds.error(ctx, str(e), delete_after=7, reply=True)
+            return
+
+        await self._loan_admin_card(
+            ctx,
+            member,
+            snapshot,
+            title="Loan term updated",
+            note=(
+                f"Due date moved to **{new_due.strftime('%Y-%m-%d')}** "
+                f"({days} days from now). Status left as `{snapshot['status']}`."
+            ),
+        )
+
+    @loan_admin.command(
+        name="forgive",
+        aliases=["writeoff", "waive"],
+        description="Write off a member's loan balance.",
+    )
+    async def loan_admin_forgive(
+        self, ctx: commands.Context, member: discord.Member
+    ) -> None:
+        """Close a loan as paid without taking payment, and thaw the wallet."""
+        loan = await self.bot.database.get_open_loan_for_user(member.id)
+        if loan is None:
+            await Embeds.error(
+                ctx,
+                f"{member.display_name} has no open loan.",
+                delete_after=7,
+                reply=True,
+            )
+            return
+
+        total = Decimal(str(loan.total_repay))
+        try:
+            snapshot = await self.bot.database.update_loan_for_user(
+                member.id, new_status="paid", new_amount_paid=total
+            )
+        except ValueError as e:
+            await Embeds.error(ctx, str(e), delete_after=7, reply=True)
+            return
+
+        thawed = False
+        wallet = await self.bot.database.get_wallet_by_user_id(member.id)
+        if wallet is not None and wallet.wallet_frozen:
+            wallet_id = await self.bot.database.get_wallet_id_for_user(member.id)
+            await self.bot.database.unfreeze_wallet(wallet_id)
+            thawed = True
+
+        note = "Balance written off; the loan is closed as `paid`."
+        if thawed:
+            note += "\nTheir frozen wallet has been thawed."
+        await self._loan_admin_card(
+            ctx, member, snapshot, title="Loan forgiven", note=note
+        )
+
+    @loan_admin.command(
+        name="default",
+        aliases=["markdefault"],
+        description="Mark a member's loan as defaulted.",
+    )
+    async def loan_admin_default(
+        self, ctx: commands.Context, member: discord.Member
+    ) -> None:
+        """Mark a loan defaulted by hand and freeze the member's wallet."""
+        loan = await self.bot.database.get_open_loan_for_user(member.id)
+        if loan is None:
+            await Embeds.error(
+                ctx,
+                f"{member.display_name} has no open loan.",
+                delete_after=7,
+                reply=True,
+            )
+            return
+
+        now = discord.utils.utcnow()
+        try:
+            snapshot = await self.bot.database.update_loan_for_user(
+                member.id, new_status="defaulted", new_defaulted_date=now
+            )
+        except ValueError as e:
+            await Embeds.error(ctx, str(e), delete_after=7, reply=True)
+            return
+
+        frozen = False
+        wallet = await self.bot.database.get_wallet_by_user_id(member.id)
+        if wallet is not None and not wallet.wallet_frozen:
+            wallet_id = await self.bot.database.get_wallet_id_for_user(member.id)
+            await self.bot.database.freeze_wallet(wallet_id)
+            frozen = True
+
+        note = (
+            "Loan marked `defaulted`. The automatic path still thaws the wallet "
+            "7 days after the defaulted date."
+        )
+        if frozen:
+            note += "\nTheir wallet has been frozen."
+        await self._loan_admin_card(
+            ctx, member, snapshot, title="Loan defaulted", note=note
+        )
+
+    @loan_admin.command(
+        name="setdefault",
+        aliases=["defaultrate"],
+        description="Set the interest rate charged on new loans.",
+    )
+    async def loan_admin_setdefault(
+        self, ctx: commands.Context, percent: str
+    ) -> None:
+        """Set the rate new loans are written at, e.g. `!loan admin setdefault 12`."""
+        settings = getattr(self.bot, "dash_settings", None)
+        if settings is None:
+            await Embeds.error(
+                ctx,
+                "The settings store isn't ready yet — try again in a moment.",
+                delete_after=7,
+                reply=True,
+            )
+            return
+
+        rate = await self._parse_loan_rate(ctx, percent)
+        if rate is None:
+            return
+
+        await settings.set_value(
+            LOAN_DEFAULT_RATE_KEY, str(rate), guild_id=current_scope()
+        )
+        await Embeds.custom(
+            ctx,
+            f"New loans will charge **{self._format_rate(rate)}** interest.",
+            color=discord.Color.blurple(),
+            delete_after=None,
+            reply=True,
+            mention_author=True,
+        )
+
+    @loan_admin.command(
+        name="setterm",
+        aliases=["term", "defaultterm"],
+        description="Set how many days new loans get.",
+    )
+    async def loan_admin_setterm(self, ctx: commands.Context, days: int) -> None:
+        """Set the term new loans are given, in days (`!loan admin setterm 5`)."""
+        if days < 1 or days > 365:
+            await Embeds.error(
+                ctx, "Days must be between 1 and 365.", delete_after=7, reply=True
+            )
+            return
+
+        settings = getattr(self.bot, "dash_settings", None)
+        if settings is None:
+            await Embeds.error(
+                ctx,
+                "The settings store isn't ready yet — try again in a moment.",
+                delete_after=7,
+                reply=True,
+            )
+            return
+
+        await settings.set_value(
+            LOAN_DEFAULT_TERM_KEY, int(days), guild_id=current_scope()
+        )
+        await Embeds.custom(
+            ctx,
+            f"New loans will be due **{days} days** after they are taken.",
+            color=discord.Color.blurple(),
+            delete_after=None,
+            reply=True,
+            mention_author=True,
+        )
+
+    @loan_admin.command(
+        name="toggle",
+        aliases=["enable", "disable"],
+        description="Allow or stop new loans in this economy.",
+    )
+    async def loan_admin_toggle(
+        self, ctx: commands.Context, mode: str = None
+    ) -> None:
+        """Turn new loans on or off. With no argument, flips the current state."""
+        settings = getattr(self.bot, "dash_settings", None)
+        if settings is None:
+            await Embeds.error(
+                ctx,
+                "The settings store isn't ready yet — try again in a moment.",
+                delete_after=7,
+                reply=True,
+            )
+            return
+
+        if mode is None:
+            new_value = not self._loan_settings()["enabled"]
+        else:
+            token = mode.strip().lower()
+            if token in {"on", "enable", "enabled", "true", "yes", "start"}:
+                new_value = True
+            elif token in {"off", "disable", "disabled", "false", "no", "stop"}:
+                new_value = False
+            else:
+                await Embeds.error(
+                    ctx, "Pick `on` or `off`.", delete_after=7, reply=True
+                )
+                return
+
+        await settings.set_flag(LOAN_ENABLED_KEY, new_value, guild_id=current_scope())
+        await Embeds.custom(
+            ctx,
+            (
+                "Members can take new loans again."
+                if new_value
+                else "New loans are now switched off. Existing loans stay payable."
+            ),
+            color=discord.Color.blurple() if new_value else discord.Color.orange(),
+            delete_after=None,
+            reply=True,
+            mention_author=True,
+        )
+
+    @staticmethod
+    def _loan_field(loan, field: str):
+        """Read a field from a ``Loan`` row or from an update snapshot dict."""
+        return loan[field] if isinstance(loan, dict) else getattr(loan, field)
+
+    async def _loan_admin_card(
+        self,
+        ctx: commands.Context,
+        member: discord.Member,
+        loan,
+        *,
+        title: str,
+        note: str | None = None,
+        payments: list | None = None,
+    ) -> None:
+        """Post the shared staff card for a loan row or an update snapshot."""
+        principal = Decimal(str(self._loan_field(loan, "principal")))
+        total = Decimal(str(self._loan_field(loan, "total_repay")))
+        paid = Decimal(str(self._loan_field(loan, "amount_paid")))
+        rate = Decimal(str(self._loan_field(loan, "interest_rate")))
+        due = self._loan_field(loan, "due_date")
+        status = self._loan_field(loan, "status")
+
+        embed = discord.Embed(
+            title=title,
+            description=note or "",
+            color=discord.Color.blurple(),
+        )
+        embed.set_author(
+            name=member.display_name, icon_url=self.utils.get_avatar_url(member)
+        )
+        embed.add_field(
+            name="Principal",
+            value=f"{self.currency_name} **{await self.formatter(principal)}**",
+            inline=True,
+        )
+        embed.add_field(
+            name="Total to repay",
+            value=f"{self.currency_name} **{await self.formatter(total)}**",
+            inline=True,
+        )
+        embed.add_field(
+            name="Paid",
+            value=f"{self.currency_name} **{await self.formatter(paid)}**",
+            inline=True,
+        )
+        embed.add_field(
+            name="Remaining",
+            value=f"{self.currency_name} **{await self.formatter(total - paid)}**",
+            inline=True,
+        )
+        embed.add_field(
+            name="Interest", value=f"**{self._format_rate(rate)}**", inline=True
+        )
+        embed.add_field(name="Status", value=f"**{status}**", inline=True)
+        embed.add_field(
+            name="Due",
+            value=(
+                due.strftime("%Y-%m-%d")
+                if hasattr(due, "strftime")
+                else str(due or "—")
+            ),
+            inline=True,
+        )
+        if payments:
+            lines = []
+            for payment in payments:
+                paid_at = getattr(payment, "payment_date", None)
+                when = (
+                    paid_at.strftime("%Y-%m-%d")
+                    if hasattr(paid_at, "strftime")
+                    else "—"
+                )
+                amount = await self.formatter(
+                    Decimal(str(payment.payment_amount))
+                )
+                lines.append(f"`{when}` — {self.currency_name} {amount}")
+            embed.add_field(
+                name="Recent payments", value="\n".join(lines), inline=False
+            )
+        embed.set_footer(text=f"Loan Admin Audit · by {ctx.author}")
+        await ctx.reply(embed=embed)
 
     @commands.command(
         name="scout",
@@ -4798,6 +5459,8 @@ class Economy(commands.Cog):
             result = await self.bot.database.use_inventory_item_with_effects(
                 ctx.author.id, item_id
             )
+            # The item may have been consumed, so stop offering it in /use.
+            self._use_autocomplete_cache.pop(ctx.author.id, None)
 
             message = result.get("message", "Item used successfully!")
             if result.get("cooldown_seconds"):
@@ -4918,6 +5581,8 @@ class Economy(commands.Cog):
             result = await self.bot.database.use_inventory_item_with_effects(
                 interaction.user.id, item_id
             )
+            # The item may have been consumed, so stop offering it in /use.
+            self._use_autocomplete_cache.pop(interaction.user.id, None)
 
             message = result.get("message", "Item used successfully!")
             if result.get("cooldown_seconds"):
@@ -4946,9 +5611,30 @@ class Economy(commands.Cog):
     ) -> list[app_commands.Choice[int]]:
         """Autocomplete item names for the /use command."""
 
-        entries = await self.bot.database.get_user_inventory_grouped(
-            interaction.user.id
-        )
+        user_id = interaction.user.id
+        now = asyncio.get_running_loop().time()
+        cached = self._use_autocomplete_cache.get(user_id)
+
+        if cached is not None and now - cached[0] < 60:
+            entries = cached[1]
+        else:
+            # Discord drops an autocomplete response after three seconds, and
+            # the client spins forever if no response is sent at all. Give the
+            # read a hard budget and answer from the last known list (or with
+            # no choices) on any failure rather than letting it hang or raise.
+            try:
+                entries = await asyncio.wait_for(
+                    self.bot.database.get_user_inventory_grouped(user_id),
+                    timeout=1.5,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Inventory autocomplete for user %s failed: %s", user_id, exc
+                )
+                entries = cached[1] if cached is not None else []
+            else:
+                self._use_autocomplete_cache[user_id] = (now, entries)
+
         choices = []
         for entry in entries:
             name = entry.get("name", "Unknown")

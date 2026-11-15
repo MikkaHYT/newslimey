@@ -10,6 +10,7 @@ import re
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal
 from typing import Any, Deque, Sequence
 
@@ -260,6 +261,36 @@ PERSONAS: dict[str, Persona] = {
     persona.key: persona
     for persona in (MOMMY, OBAMA, ANDREW_TATE, DONALD_TRUMP)
 }
+
+#: Grand Theft Auto VI's release date, for the AI's live date block.
+GTA6_RELEASE_DATE = date(2026, 11, 19)
+
+
+def date_and_gta_section(today: date | None = None) -> str:
+    """The live date + GTA 6 block, rebuilt for every reply so it never goes stale."""
+    today = today or date.today()
+    days_until = (GTA6_RELEASE_DATE - today).days
+    if days_until > 1:
+        countdown = f"only {days_until} days to go"
+    elif days_until == 1:
+        countdown = "it is tomorrow"
+    elif days_until == 0:
+        countdown = "it is TODAY"
+    else:
+        countdown = "it is finally out"
+    return (
+        "\n\nTODAY'S DATE: "
+        f"{today.strftime('%A, %B')} {today.day}, {today.year}.\n"
+        "- You always know today's real date. Use it whenever dates, ages, "
+        "release dates or 'how long until' come up, and never claim you do not "
+        "know it or guess a wrong one.\n"
+        "- GTA 6 is the one thing you do not play cool about: Grand Theft Auto "
+        "VI comes out on November 19th, 2026 "
+        f"({countdown}), and you are genuinely, openly HYPED about it. Count "
+        "down the days, bring up what you will do first in Vice City, and get "
+        "the chat excited too. One hyped line where it fits is perfect - do not "
+        "turn every answer into a GTA 6 rant."
+    )
 
 #: Backup Gemini key, used when the primary one runs out of quota. Flip between
 #: the two with ``,aiapikey`` (persisted bot-wide).
@@ -681,16 +712,12 @@ def clean_allegation(text: Any) -> str:
 # ,gay / ,pussy / ,dih / ,ship — the model picks the number
 # ============================================================
 
-# How much of the target's chat is gathered before a verdict. Every use of a
-# metre re-gathers this, so the budget is kept tight: the channel the command ran
-# in is read first, then a few more of the server's text channels, and the sweep
-# stops the moment the line or character cap is filled. 100 is the most one
-# channel can hand back in a single request, so that is where per-channel sits -
-# going higher would cost a second round trip per channel for very little extra.
-METER_CONTEXT_PER_CHANNEL = 100
-METER_CONTEXT_CHANNELS = 4
+# How much of the target's chat is read before a verdict: the most recent
+# messages of the channel the command ran in, filtered down to the member(s)
+# being judged. 100 is the most one channel can hand back in a single request.
+METER_CONTEXT_MESSAGES = 100
 METER_CONTEXT_MAX_LINES = 100
-METER_CONTEXT_MAX_CHARS = 4_000
+METER_CONTEXT_MAX_CHARS = 8_000
 METER_CONTEXT_LINE_CHARS = 200
 
 # Hot enough that the same conversation does not always produce the same number.
@@ -4580,6 +4607,7 @@ class AIChat(commands.Cog, name="AI"):
                     "in character while you do it.\n"
                 )
                 system_instruction += self._server_prompt_section(guild)
+                system_instruction += date_and_gta_section()
             else:
                 system_instruction = (
                     f"You ARE Juice WRLD - Jarad Higgins, the rapper - hanging out in the "
@@ -4660,6 +4688,7 @@ class AIChat(commands.Cog, name="AI"):
                 system_instruction += self._extra_powers_section()
                 system_instruction += self._server_settings_section(guild)
                 system_instruction += self._server_prompt_section(guild)
+                system_instruction += date_and_gta_section()
 
             tool_search_web = types.FunctionDeclaration(
                 name="search_web",
@@ -5214,63 +5243,49 @@ class AIChat(commands.Cog, name="AI"):
         members: Sequence[Any],
         channel: Any = None,
         *,
-        per_channel: int = METER_CONTEXT_PER_CHANNEL,
-        max_channels: int = METER_CONTEXT_CHANNELS,
+        limit: int = METER_CONTEXT_MESSAGES,
         max_lines: int = METER_CONTEXT_MAX_LINES,
         max_chars: int = METER_CONTEXT_MAX_CHARS,
     ) -> str:
-        """Recent messages from the given members, oldest first, for a verdict.
+        """The given members' messages from this channel, oldest first.
 
-        The channel the command ran in is read first, then a few more of the
-        server's text channels, so the model is handed a recent slice of what
-        the member actually says without making every metre wait on a long sweep
-        of the whole server. Channels the bot cannot read are skipped, and
-        collection stops the moment the line / character cap is hit.
+        Only the channel the command ran in is read - its last ``limit``
+        messages - so the verdict is about the conversation in front of the
+        member, not chat pulled from elsewhere on the server. Lines are filtered
+        to the member(s) being judged and collection stops the moment the line
+        or character cap is hit.
         """
         members = [member for member in (members or []) if member is not None]
-        if not members:
+        if not members or channel is None:
             return ""
         names = {
             int(getattr(member, "id", 0)): allegation_subject(member)
             for member in members
         }
 
-        channels: list[Any] = []
-        if channel is not None:
-            channels.append(channel)
-        guild = getattr(channel, "guild", None) or getattr(members[0], "guild", None)
-        if guild is not None:
-            for candidate in getattr(guild, "text_channels", None) or []:
-                if candidate is not channel:
-                    channels.append(candidate)
-
         found: list[tuple[Any, str]] = []
         total = 0
-        for source in channels[:max_channels]:
-            try:
-                async for message in source.history(
-                    limit=per_channel, oldest_first=False
-                ):
-                    author = getattr(message, "author", None)
-                    user_id = int(getattr(author, "id", 0) or 0)
-                    if user_id not in names:
-                        continue
-                    content = re.sub(
-                        r"\s+", " ", str(getattr(message, "clean_content", "") or "")
-                    ).strip()
-                    if not content:
-                        continue
-                    if len(content) > METER_CONTEXT_LINE_CHARS:
-                        content = content[: METER_CONTEXT_LINE_CHARS - 1].rstrip() + "…"
-                    line = f"{names[user_id]}: {content}"
-                    if len(found) >= max_lines or total + len(line) > max_chars:
-                        found.sort(key=lambda item: item[0])
-                        return "\n".join(text for _, text in found)
-                    found.append((getattr(message, "created_at", None), line))
-                    total += len(line) + 1
-            except Exception:
-                # A channel we cannot read just means less context, never a failed roll.
-                continue
+        try:
+            async for message in channel.history(limit=limit, oldest_first=False):
+                author = getattr(message, "author", None)
+                user_id = int(getattr(author, "id", 0) or 0)
+                if user_id not in names:
+                    continue
+                content = re.sub(
+                    r"\s+", " ", str(getattr(message, "clean_content", "") or "")
+                ).strip()
+                if not content:
+                    continue
+                if len(content) > METER_CONTEXT_LINE_CHARS:
+                    content = content[: METER_CONTEXT_LINE_CHARS - 1].rstrip() + "…"
+                line = f"{names[user_id]}: {content}"
+                if len(found) >= max_lines or total + len(line) > max_chars:
+                    break
+                found.append((getattr(message, "created_at", None), line))
+                total += len(line) + 1
+        except Exception:
+            # A channel we cannot read just means less context, never a failed roll.
+            pass
 
         found.sort(key=lambda item: item[0])
         return "\n".join(text for _, text in found)
@@ -5289,7 +5304,7 @@ class AIChat(commands.Cog, name="AI"):
         is a reaction to how they are talking right now rather than a random
         draw. Nothing is remembered between calls - the caller asks again on the
         next run - and returns ``None`` when the model gives nothing usable, so
-        the caller can fall back to random.
+        the caller can say so instead of inventing a number.
         """
         members = [member for member in (members or []) if member is not None]
         context = await self.fetch_member_context(members, channel)

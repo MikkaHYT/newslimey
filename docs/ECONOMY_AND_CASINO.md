@@ -461,20 +461,24 @@ Staff change a price with `!shopadmin edit <id> price=<amount>`, and
 ### Boost items are budgeted
 
 The two casino aid items - **Money Multiplier** and **Lucky Clover** - cannot
-hand out unlimited money. Their bonus is deliberately small and absolute:
+hand out unlimited money. Their bonus is budgeted as a share of the bet, so it
+scales with the stake instead of being a flat coin figure that goes stale as the
+economy grows:
 
-- the win multiplier boosts **profit only**, never your stake, and only on the
-  first 250,000 coins of a bet;
-- a **luck save** refunds (part of) the stake rather than paying a win, and is
-  never multiplied by the gamble boost;
-- one activation can never add more than 250,000 coins in total.
+- the win multiplier boosts **profit only**, never your stake, across the whole
+  bet;
+- a **luck save** refunds the stake rather than paying a win, and is never
+  multiplied by the gamble boost;
+- one activation can never add more than the stake itself in total.
 
-In practice the boosts are worth their full value at ordinary stakes and almost
-nothing on a balance-sized bet. Before this was in place a saved loss was paid
-as a win *and* multiplied, which gave a member holding both items roughly a
-300% return on every game - a coin faucet that fed straight back into the
-Treasury's minting. The limits live in `cogs/casino.py`
-(`ITEM_BOOST_STAKE_CAP`, `ITEM_BOOST_MAX_GAIN`, `LUCK_SAVE_REFUND_RATIO`).
+So a Money Multiplier (1.5x) adds half the profit on a win - a 10,000 bet that
+returns 20,000 pays 25,000 - and a Lucky Clover (1.25x) saves 20% of losses by
+returning the stake, with the added coins capped at the bet for larger payouts.
+Before the cap existed a saved loss was paid as a win *and* multiplied, which
+gave a member holding both items roughly a 300% return on every game - a coin
+faucet that fed straight back into the Treasury's minting. The limits live in
+`cogs/casino.py` (`ITEM_BOOST_STAKE_FRACTION`, `ITEM_BOOST_MAX_GAIN_FRACTION`,
+`LUCK_SAVE_REFUND_RATIO`).
 
 ### Cooldowns
 
@@ -536,6 +540,27 @@ This is a safety valve to stop a runaway drain while the rebalancer and volume-l
 ### Loans (`!loan`)
 
 You can take a loan from the Treasury. The maximum loan depends on your net worth, Treasury Health, and wealth tier. Loans must be repaid; unpaid loans can lead to forced recovery or penalties.
+
+`!loan` shows your loan, `!loan take <amount>` borrows, and `!loan repay <amount>` pays it back. New loans charge the configured interest rate and are due after the configured term (10% and 7 days unless staff change them).
+
+#### Loan administration (`!loan admin`)
+
+Staff with **Manage Server** (or the bot owner) control loans with `!loan admin`:
+
+| Command | Effect |
+| --- | --- |
+| `!loan admin` | Current rate, term, on/off switch, and the state of the loan book |
+| `!loan admin list [open\|active\|overdue\|defaulted\|paid]` | Loans with balance, rate, status and due date |
+| `!loan admin info @user` | One loan in detail, including recent payments |
+| `!loan admin setrate @user 15` | Interest rate for that one loan; total to repay is recalculated from the principal, and payments already made stay counted |
+| `!loan admin setdue @user 3` | Move that loan's due date to 3 days from now |
+| `!loan admin forgive @user` | Write the remaining balance off, close the loan as `paid`, and thaw the wallet |
+| `!loan admin default @user` | Mark the loan `defaulted` and freeze the wallet |
+| `!loan admin setdefault 12` | Interest rate applied to new loans |
+| `!loan admin setterm 5` | Days new loans are given |
+| `!loan admin toggle on\|off` | Allow or stop new loans; existing loans stay payable |
+
+The rate, term and on/off switch follow the economy scope: servers running their own economy (`!guildeconomy on`) configure theirs separately from the shared one.
 
 ### Transfers (`!transfer` / `!give`)
 
