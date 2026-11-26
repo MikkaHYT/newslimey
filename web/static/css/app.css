@@ -233,6 +233,92 @@ pre,
   align-items: center;
 }
 
+.rail-search {
+  width: 46px;
+  height: 46px;
+  flex: none;
+  border-radius: 16px;
+  display: grid;
+  place-items: center;
+  background: var(--panel-2);
+  border: 1px solid var(--border-soft);
+  color: var(--muted);
+  cursor: pointer;
+  transition: 0.16s ease;
+}
+
+.rail-search:hover {
+  color: var(--text);
+  border-color: var(--accent);
+  transform: translateY(-1px);
+}
+
+.rail-search[aria-expanded="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: rgba(110, 231, 168, 0.45);
+}
+
+.guild-search {
+  position: fixed;
+  left: calc(var(--rail) + 8px);
+  top: 12px;
+  width: min(300px, calc(100vw - var(--rail) - 16px));
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
+
+.guild-search-results {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: min(58vh, 420px);
+  overflow-y: auto;
+}
+
+.guild-search-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.guild-search-item:hover,
+.guild-search-item:focus-visible {
+  background: var(--panel-2);
+  outline: none;
+}
+
+.guild-search-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.guild-search-empty {
+  padding: 10px 8px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
 .sidebar {
   background: var(--bg-2);
   border-right: 1px solid var(--border-soft);

@@ -22,6 +22,8 @@ logger = logging.getLogger("discord.client")
 WEATHER_API_KEY = os.getenv("WEATHER_API_KEY")
 #: The bucket folder the drive publishes the Death Race For Dicks tracks in.
 DRFD_FOLDER = "Death-Race-For-Dicks"
+#: Feedback submissions are DM'd to this user.
+FEEDBACK_OWNER_ID = 217389696043450368
 
 class Misc(commands.Cog, name="Misc"):
     def __init__(self, bot: commands.Bot) -> None:
@@ -1470,6 +1472,75 @@ class Misc(commands.Cog, name="Misc"):
                     )
                     embed.set_footer(text=f"Local Time: {localtime}")
                     await ctx.reply(embed=embed)
+
+    def _build_feedback_embed(self, ctx: Context, text: str) -> discord.Embed:
+        """Build the owner-facing DM for a feedback submission."""
+        # Embed descriptions cap at 4096 characters. A normal Discord message
+        # is shorter than this, but slash submissions can be longer.
+        shown = text if len(text) <= 4000 else f"{text[:3997]}..."
+        embed = discord.Embed(
+            title="📝 New feedback",
+            description=shown,
+            color=discord.Color.blurple(),
+            timestamp=discord.utils.utcnow(),
+        )
+        embed.add_field(
+            name="From",
+            value=f"{ctx.author} (`{ctx.author.id}`)",
+            inline=False,
+        )
+        embed.add_field(
+            name="Server",
+            value=f"{ctx.guild.name} (`{ctx.guild.id}`)",
+            inline=False,
+        )
+        channel_name = getattr(ctx.channel, "name", None)
+        channel_label = (
+            f"#{channel_name} (`{ctx.channel.id}`)"
+            if channel_name
+            else f"`{ctx.channel.id}`"
+        )
+        embed.add_field(name="Channel", value=channel_label, inline=False)
+        if len(text) > 4000:
+            embed.set_footer(text=f"Truncated from {len(text):,} characters")
+        return embed
+
+    @commands.hybrid_command(
+        name="feedback",
+        description="Send a complaint or feedback to the bot owner.",
+    )
+    @commands.guild_only()
+    @unified_cooldown(30)
+    async def feedback(self, ctx: Context, *, text: str) -> None:
+        """DM a feedback submission to the bot owner."""
+        text = text.strip()
+        if not text:
+            await ctx.reply("Give me some feedback to send.", delete_after=10)
+            return
+
+        await ctx.defer()
+        try:
+            owner = self.bot.get_user(FEEDBACK_OWNER_ID)
+            if owner is None:
+                owner = await self.bot.fetch_user(FEEDBACK_OWNER_ID)
+            await owner.send(embed=self._build_feedback_embed(ctx, text))
+        except (discord.Forbidden, discord.NotFound):
+            await ctx.reply(
+                "❌ I couldn't DM the bot owner. Their DMs may be closed.",
+                delete_after=10,
+            )
+            return
+        except discord.HTTPException as exc:
+            logger.warning("Failed to deliver feedback DM: %s", exc)
+            await ctx.reply(
+                "❌ I couldn't deliver your feedback right now. Try again later.",
+                delete_after=10,
+            )
+            return
+
+        await ctx.reply(
+            "✅ Your feedback has been sent to the bot owner.", delete_after=10
+        )
 
 
 async def setup(bot) -> None:

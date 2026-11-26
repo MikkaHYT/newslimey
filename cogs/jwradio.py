@@ -6,6 +6,7 @@ import os
 import random
 import re
 import subprocess
+import time
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,6 +17,7 @@ import aiohttp
 import discord
 from discord.ext import commands
 
+from utils.core import radio as radio_utils
 from utils.core.prefixes import prefix_for
 
 
@@ -28,6 +30,16 @@ BROWSE_ENDPOINT = f"{API_BASE}/files/browse/"
 FILE_INFO_ENDPOINT = f"{API_BASE}/files/info/"
 DOWNLOAD_ENDPOINT = f"{API_BASE}/files/download/"
 RADIO_RANDOM_ENDPOINT = f"{API_BASE}/radio/random/"
+
+#: The public catalogue that carries timed lyrics. The file API above has no
+#: slug ids of its own, so a radio track is matched to one of these entries by
+#: title and length before its LRC sheet is fetched.
+JUICEWRLD_IO_API = "https://juicewrld.io/api/v1"
+JUICEWRLD_IO_LYRICS = "https://juicewrld.io/api/lyrics"
+#: How often the lyric card checks whether the highlighted line moved.
+LYRICS_TICK = 1.5
+#: How many lines of a synced sheet the card shows around the current one.
+LYRICS_WINDOW = 9
 
 API_TIMEOUT = 30
 MAX_RESULTS = 25
@@ -378,6 +390,38 @@ def song_length(song):
         minutes, seconds = divmod(seconds, 60)
         return f"{minutes}:{seconds:02d}"
     return display(value)
+
+
+def song_length_seconds(song) -> Optional[float]:
+    """A song's length in seconds, from ``217``, ``"217"`` or ``"3:37"``."""
+    value = first_value(
+        song,
+        "length",
+        "duration",
+        "duration_text",
+        "durationText",
+        default=None,
+    )
+    if isinstance(value, dict):
+        value = value.get("seconds") or value.get("text")
+    if isinstance(value, (int, float)):
+        return float(value) if value > 0 else None
+    text = str(value or "").strip()
+    if not text or text == "N/A":
+        return None
+    if ":" in text:
+        try:
+            total = 0.0
+            for part in text.split(":"):
+                total = total * 60 + float(part)
+        except ValueError:
+            return None
+        return total if total > 0 else None
+    try:
+        number = float(text)
+    except ValueError:
+        return None
+    return number if number > 0 else None
 
 
 def song_location(song):
@@ -837,6 +881,9 @@ def build_radio_details(song: Any, player: "JWRadioPlayer") -> str:
 class JuiceWRLDAPI:
     def __init__(self):
         self.session: Optional[aiohttp.ClientSession] = None
+        #: Catalog lookups and lyric sheets, keyed by title+length and by song.
+        self._io_songs: dict[str, Optional[dict]] = {}
+        self._lyrics: dict[str, Optional[radio_utils.Lyrics]] = {}
 
     async def start(self):
         if self.session is None or self.session.closed:
@@ -918,6 +965,141 @@ class JuiceWRLDAPI:
         endpoint = f"songs/{song_id}/"
         return await self.request(endpoint)
 
+    async def find_io_song(self, song):
+        """Match a file-API track to its juicewrld.io catalogue entry.
+
+        The two catalogues use different identifiers (the file API's numeric
+        ids don't exist on the site), so the title and length pick the site's
+        entry. The closest length wins, which keeps a live or remix version
+        from answering for the plain recording.
+        """
+        title = song_title(song)
+        if not title:
+            return None
+        duration = song_length_seconds(song)
+        cache_key = f"{normalize_title(title)}|{int(duration or 0)}"
+        if cache_key in self._io_songs:
+            return self._io_songs[cache_key]
+
+        data = await self.request(
+            f"{JUICEWRLD_IO_API}/songs",
+            params={"q": title, "limit": 10},
+        )
+        results = data.get("data") if isinstance(data, dict) else None
+        wanted = normalize_title(title)
+        best: Optional[dict] = None
+        best_score = 0.0
+        for item in results or []:
+            if not isinstance(item, dict):
+                continue
+            candidate = normalize_title(str(item.get("title") or ""))
+            if not candidate or not wanted:
+                continue
+            if candidate == wanted:
+                score = 100.0
+            elif wanted in candidate or candidate in wanted:
+                score = 60.0
+            else:
+                continue
+
+            length = item.get("duration")
+            seconds = length.get("seconds") if isinstance(length, dict) else None
+            if duration and isinstance(seconds, (int, float)):
+                gap = abs(float(seconds) - duration)
+                if gap <= 2:
+                    score += 30.0
+                elif gap <= 5:
+                    score += 18.0
+                elif gap <= 10:
+                    score += 8.0
+                elif gap > 45:
+                    score -= 12.0
+            if item.get("hasLyrics"):
+                score += 4.0
+            if item.get("status") == "released":
+                score += 2.0
+            if score > best_score:
+                best_score = score
+                best = item
+
+        if best_score < 60.0:
+            best = None
+        self._io_songs[cache_key] = best
+        if len(self._io_songs) > 250:
+            self._io_songs.pop(next(iter(self._io_songs)))
+        return best
+
+    async def timed_lyrics(self, song) -> Optional[radio_utils.Lyrics]:
+        """Timed lyrics from juicewrld.io, falling back to the file API.
+
+        The site's ``/api/lyrics/{id}`` returns plain text and an LRC sheet. A
+        song whose site entry has no aligned sheet still uses this catalogue's
+        own ``synced_lyrics``, so a missing match never costs the card its
+        timings.
+        """
+        if not isinstance(song, dict) or song.get("is_custom"):
+            return None
+        identity = str(
+            first_value(song, "id", "song_id", "songId", default="")
+            or song_title(song)
+        )
+        if identity in self._lyrics:
+            return self._lyrics[identity]
+
+        found: Optional[radio_utils.Lyrics] = None
+        io_song = await self.find_io_song(song)
+        if io_song and io_song.get("id"):
+            data = await self.request(
+                f"{JUICEWRLD_IO_LYRICS}/{quote(str(io_song['id']), safe='')}"
+            )
+            if isinstance(data, dict):
+                synced = radio_utils.parse_lrc(str(data.get("synced") or ""))
+                plain = str(data.get("plain") or "").strip()
+                if synced:
+                    found = radio_utils.Lyrics(
+                        plain=plain or "\n".join(text for _, text in synced),
+                        synced=synced,
+                        source="juicewrld.io",
+                    )
+                elif plain:
+                    found = radio_utils.Lyrics(
+                        plain=plain, synced=[], source="juicewrld.io"
+                    )
+
+        if found is None or not found.is_synced:
+            synced = radio_utils.parse_lrc(
+                str(first_value(song, "synced_lyrics", "syncedLyrics", default="") or "")
+            )
+            if synced:
+                plain = str(
+                    first_value(
+                        song, "lyrics", "plain_lyrics", "plainLyrics", default=""
+                    )
+                    or ""
+                ).strip()
+                found = radio_utils.Lyrics(
+                    plain=plain or "\n".join(text for _, text in synced),
+                    synced=synced,
+                    source="juicewrldapi.com",
+                )
+
+        if found is None:
+            plain = str(
+                first_value(
+                    song, "lyrics", "plain_lyrics", "plainLyrics", default=""
+                )
+                or ""
+            ).strip()
+            if plain:
+                found = radio_utils.Lyrics(
+                    plain=plain, synced=[], source="juicewrldapi.com"
+                )
+
+        self._lyrics[identity] = found
+        if len(self._lyrics) > 250:
+            self._lyrics.pop(next(iter(self._lyrics)))
+        return found
+
     async def file_info(self, path):
         path = normalize_path(path)
         if not path:
@@ -975,6 +1157,19 @@ class JWRadioPlayer:
         self._prefetched_song = None
         self._prefetched_playable = None
         self._prefetch_task: asyncio.Task | None = None
+        #: Timed lyrics for the current track, and the card that follows them.
+        self.lyrics = None
+        self.lyrics_message = None
+        self._lyrics_task: asyncio.Task | None = None
+        self._lyrics_index = -2
+        self._position_base = 0.0
+        self._started_at: float | None = None
+
+    def position(self) -> float:
+        """Seconds into the current track, honouring pauses."""
+        if self._started_at is None:
+            return self._position_base
+        return self._position_base + (time.monotonic() - self._started_at)
 
     def add_to_queue(self, song):
         self.queue.append(song)
@@ -1093,6 +1288,8 @@ class JWRadioPlayer:
             filter_chain = self.cog.filter_chain(self.guild_id)
 
             previous_song = self.current_song
+            if previous_song is not song:
+                await self._retire_lyrics()
             self.current_song = song
             self.current_url = play_url
             self.paused = False
@@ -1135,6 +1332,8 @@ class JWRadioPlayer:
                 )
 
             self.voice.play(source, after=after_play)
+            self._position_base = 0.0
+            self._started_at = time.monotonic()
             started = True
             if push_history and previous_song is not None and previous_song is not song:
                 self.history.append(previous_song)
@@ -1184,12 +1383,15 @@ class JWRadioPlayer:
         if self.voice and self.voice.is_paused():
             self.voice.resume()
             self.paused = False
+            self._started_at = time.monotonic()
             await self.update_message()
             return
         await self._advance()
 
     async def pause(self):
         if self.voice and self.voice.is_playing():
+            self._position_base = self.position()
+            self._started_at = None
             self.voice.pause()
             self.paused = True
             await self.update_message()
@@ -1198,7 +1400,79 @@ class JWRadioPlayer:
         if self.voice and self.voice.is_paused():
             self.voice.resume()
             self.paused = False
+            self._started_at = time.monotonic()
             await self.update_message()
+
+    # -- lyrics ----------------------------------------------------------
+
+    async def show_lyrics(self, channel: discord.abc.Messageable) -> bool:
+        """Post the timed-lyrics card, or take it down if it is already up."""
+        if self.lyrics_message is not None:
+            await self._retire_lyrics()
+            return False
+        if self.current_song is None:
+            return False
+        if self.lyrics is None:
+            self.lyrics = await self.cog.api.timed_lyrics(self.current_song)
+        self._lyrics_index = -2
+        self.lyrics_message = await channel.send(view=JWRadioLyricsView(self))
+        self._start_lyrics_task()
+        return True
+
+    async def _retire_lyrics(self) -> None:
+        """Drop the lyric card and its loop; the next song starts without it."""
+        await self._stop_lyrics_task()
+        if self.lyrics_message is not None:
+            try:
+                await self.lyrics_message.delete()
+            except discord.HTTPException:
+                pass
+            self.lyrics_message = None
+        self.lyrics = None
+        self._lyrics_index = -2
+
+    def _start_lyrics_task(self) -> None:
+        if self.lyrics_message is None or not (self.lyrics and self.lyrics.is_synced):
+            return
+        if self._lyrics_task is None or self._lyrics_task.done():
+            self._lyrics_task = self.cog.bot.loop.create_task(self._lyrics_loop())
+
+    async def _stop_lyrics_task(self) -> None:
+        task = self._lyrics_task
+        self._lyrics_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    async def _lyrics_loop(self) -> None:
+        """Repaint the lyric card only when the highlighted line actually moves."""
+        try:
+            while True:
+                await asyncio.sleep(LYRICS_TICK)
+                message = self.lyrics_message
+                if message is None or self.lyrics is None or not self.lyrics.is_synced:
+                    return
+                if not self.voice or not (
+                    self.voice.is_playing() or self.voice.is_paused()
+                ):
+                    return
+                index = radio_utils.line_index(self.lyrics.synced, self.position())
+                if index != self._lyrics_index:
+                    self._lyrics_index = index
+                    try:
+                        await message.edit(view=JWRadioLyricsView(self))
+                    except discord.NotFound:
+                        self.lyrics_message = None
+                        return
+                    except discord.HTTPException:
+                        logger.debug("[Radio] could not update lyrics", exc_info=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("[Radio] lyrics loop crashed")
 
     async def update_message(self):
         """Repaint the radio card, putting a fresh one up if it has gone.
@@ -1254,7 +1528,9 @@ class JWRadioView(discord.ui.LayoutView):
                     LoopButton(player),
                 )
             )
-            container.add_item(discord.ui.ActionRow(StationSwitchButton(player)))
+            container.add_item(
+                discord.ui.ActionRow(StationSwitchButton(player), LyricsButton(player))
+            )
             self.add_item(container)
             return
 
@@ -1288,7 +1564,9 @@ class JWRadioView(discord.ui.LayoutView):
                 LoopButton(player),
             )
         )
-        container.add_item(discord.ui.ActionRow(StationSwitchButton(player)))
+        container.add_item(
+            discord.ui.ActionRow(StationSwitchButton(player), LyricsButton(player))
+        )
 
         uploads = player.cog.get_uploads(player.guild_id)
         if uploads:
@@ -1298,6 +1576,63 @@ class JWRadioView(discord.ui.LayoutView):
 
         container.add_item(text_display(QUEUE_HINT))
         self.add_item(container)
+
+
+class JWRadioLyricsView(discord.ui.LayoutView):
+    """The timed-lyrics card, with the line being sung set in bold."""
+
+    def __init__(self, player: JWRadioPlayer):
+        super().__init__(timeout=None)
+        song = player.current_song
+        lyrics = player.lyrics
+        container = discord.ui.Container(accent_color=EMBED_COLOR)
+
+        if song is None or lyrics is None:
+            container.add_item(
+                text_display(
+                    "# 📜 Lyrics\n"
+                    "-# No timed lyrics were found for this track."
+                )
+            )
+            self.add_item(container)
+            return
+
+        position = player.position()
+        duration = song_length_seconds(song)
+        header = f"# 📜 {song_title(song)}"
+        if duration:
+            header += (
+                f"\n`{radio_utils.clock(position)} "
+                f"{radio_utils.progress_bar(position, duration)} "
+                f"{radio_utils.clock(duration)}`"
+            )
+        container.add_item(text_display(header))
+        container.add_item(small_separator())
+
+        if lyrics.is_synced:
+            container.add_item(text_display(_synced_block(lyrics, position)))
+        else:
+            container.add_item(
+                text_display((lyrics.plain.strip() or "No lyrics found.")[:3900])
+            )
+            container.add_item(
+                text_display("-# No timed lyrics for this track — showing plain text.")
+            )
+        self.add_item(container)
+
+
+def _synced_block(lyrics: radio_utils.Lyrics, position: float) -> str:
+    lines = lyrics.synced
+    current = radio_utils.line_index(lines, position)
+    half = LYRICS_WINDOW // 2
+    start = max(0, min(current - half, max(0, len(lines) - LYRICS_WINDOW)))
+    window = lines[start : start + LYRICS_WINDOW]
+    rendered: list[str] = []
+    for offset, (_, text) in enumerate(window):
+        index = start + offset
+        line = text or "♪"
+        rendered.append(f"**{line}**" if index == current else f"-# {line}")
+    return "\n".join(rendered)
 
 
 class PlayButton(discord.ui.Button):
@@ -1376,6 +1711,33 @@ class PreviousButton(discord.ui.Button):
     async def callback(self, interaction):
         await interaction.response.defer()
         await self.player.previous()
+
+
+class LyricsButton(discord.ui.Button):
+    """Pulls up the live, timed-lyrics card for the track on air."""
+
+    def __init__(self, player: JWRadioPlayer):
+        self.player = player
+        super().__init__(
+            emoji="📜",
+            style=(
+                discord.ButtonStyle.success
+                if player.lyrics_message is not None
+                else discord.ButtonStyle.secondary
+            ),
+            disabled=player.current_song is None,
+            custom_id="jwradio_lyrics",
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        channel = interaction.channel
+        if isinstance(channel, discord.abc.Messageable):
+            try:
+                await self.player.show_lyrics(channel)
+            except Exception:
+                logger.exception("[Radio] Could not show lyrics")
+        await self.player.update_message()
 
 
 class StationSwitchButton(discord.ui.Button):

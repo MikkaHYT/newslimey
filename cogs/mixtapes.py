@@ -71,11 +71,17 @@ from discord.ext import commands
 from discord.utils import DEFAULT_FILE_SIZE_LIMIT_BYTES
 
 from config import EMBED_COLOR, PREFIX, PROJECT_EMOJI_NAMES
+from utils.cooldown import unified_cooldown
 from utils.core import cache_registry
 from utils.core.cache_registry import CacheProvider, ReloadResult
 from utils.core.helpers import fmtseconds
 from utils.core.id3 import read_tags
-from utils.core.drive import link_for as drive_link_for
+from utils.core.drive import (
+    PUBLIC_FOLDER,
+    DriveConfig,
+    link_for as drive_link_for,
+    upload_stats,
+)
 from utils.core.r2 import content_disposition
 from utils.core.mixtapes import (
     DEFAULT_PROJECT_EMOJI,
@@ -1515,6 +1521,356 @@ class Mixtapes(commands.Cog):
                     f"{DEFAULT_PROJECT_EMOJI}."
                 )
             )
+        await ctx.send(view=SimpleLayout(container))
+
+    def _stats_footer(self, elapsed_ms: float, generated_at: float) -> str:
+        """The timing line under an upload-stats card.
+
+        The drive's round trip is measured here rather than reported by it, so
+        the number includes the whole request; the gateway latency and the
+        listing's own age say whether a weird figure is the drive or the bot.
+        """
+        parts = [f"Drive replied in {elapsed_ms:.0f} ms"]
+        if self.bot.latency:
+            parts.append(f"gateway {self.bot.latency * 1000:.0f} ms")
+        if generated_at:
+            parts.append(f"updated <t:{int(generated_at)}:R>")
+        return "-# " + " · ".join(parts)
+
+    @commands.group(
+        name="uploadstats",
+        aliases=["ustats"],
+        description="Who has uploaded what to Slimey Drive.",
+        invoke_without_command=True,
+    )
+    @commands.guild_only()
+    @unified_cooldown(10)
+    async def uploadstats(self, ctx: commands.Context) -> None:
+        """Show upload totals and the top uploaders on Slimey Drive.
+
+        The drive publishes the bucket's `uploads/` folder (every `,upload`
+        lands there under the uploader's name), so its bot API can total it up
+        without the bot holding a second index. Usage: `{PREFIX}uploadstats`.
+        """
+        config = DriveConfig.from_env()
+        if config is None:
+            await self._error(
+                ctx,
+                "Slimey Drive isn't configured, so there are no upload stats "
+                "to show.",
+            )
+            return
+
+        started = time.perf_counter()
+        async with ctx.typing():
+            stats = await upload_stats(limit=10)
+        elapsed = (time.perf_counter() - started) * 1000
+        if stats is None:
+            await self._error(
+                ctx,
+                "I couldn't reach Slimey Drive just now — try again in a moment.",
+            )
+            return
+
+        container = discord.ui.Container(accent_color=EMBED_COLOR)
+        container.add_item(
+            discord.ui.TextDisplay(
+                f"# 📤 Upload stats\n"
+                f"-# {stats.files_total:,} file(s) · {format_size(stats.size_total)} · "
+                f"{stats.uploaders_total:,} uploader(s)"
+            )
+        )
+        container.add_item(
+            discord.ui.Separator(spacing=discord.SeparatorSpacing.small)
+        )
+
+        if stats.uploaders:
+            lines = []
+            for rank, uploader in enumerate(stats.uploaders[:10], 1):
+                medal = "👑" if rank == 1 else f"`{rank}.`"
+                lines.append(
+                    f"{medal} **{uploader.name}** — {uploader.count:,} file(s) · "
+                    f"{format_size(uploader.size)}"
+                )
+            container.add_item(discord.ui.TextDisplay("\n".join(lines)))
+        else:
+            container.add_item(discord.ui.TextDisplay("No uploads yet."))
+
+        container.add_item(
+            discord.ui.Separator(spacing=discord.SeparatorSpacing.small)
+        )
+        container.add_item(
+            discord.ui.TextDisplay(
+                f"{self._stats_footer(elapsed, stats.generated_at)}\n"
+                f"-# `{PREFIX}uploadstats user @member` · "
+                f"`{PREFIX}uploadstats recent` · `{PREFIX}uploadstats here`"
+            )
+        )
+
+        folder_url = _button_url(f"{config.base_url}/public/{PUBLIC_FOLDER}")
+        if folder_url:
+            container.add_item(
+                discord.ui.ActionRow(
+                    _link_button("Open uploads folder", folder_url, emoji="📁")
+                )
+            )
+
+        await ctx.send(view=SimpleLayout(container))
+
+    @uploadstats.command(
+        name="user",
+        aliases=["u"],
+        description="Show one uploader's files.",
+    )
+    @commands.guild_only()
+    @unified_cooldown(10)
+    async def uploadstats_user(
+        self, ctx: commands.Context, member: discord.Member
+    ) -> None:
+        """Show a member's upload count, space used and newest files.
+
+        Uploads are filed under the member's Discord username at the time of
+        the upload, so a name changed since then leaves the files under the old
+        folder — that is why the folder name is shown with the numbers.
+        """
+        config = DriveConfig.from_env()
+        if config is None:
+            await self._error(
+                ctx,
+                "Slimey Drive isn't configured, so there are no upload stats "
+                "to show.",
+            )
+            return
+
+        folder = _bucket_user(member.name)
+        started = time.perf_counter()
+        async with ctx.typing():
+            stats = await upload_stats(user=folder, limit=10)
+        elapsed = (time.perf_counter() - started) * 1000
+        if stats is None:
+            await self._error(
+                ctx,
+                "I couldn't reach Slimey Drive just now — try again in a moment.",
+            )
+            return
+
+        detail = stats.user
+        if detail is None or not stats.user_files:
+            await self._error(
+                ctx,
+                f"I couldn't find any uploads under **{folder}**. If "
+                f"{member.display_name} changed their Discord username after "
+                "uploading, the files still sit under the old one.",
+            )
+            return
+
+        container = discord.ui.Container(accent_color=EMBED_COLOR)
+        container.add_item(
+            discord.ui.TextDisplay(
+                f"# 📤 {member.display_name}\n"
+                f"-# {detail.count:,} file(s) · {format_size(detail.size)} · "
+                f"folder `{folder}`"
+            )
+        )
+        container.add_item(
+            discord.ui.Separator(spacing=discord.SeparatorSpacing.small)
+        )
+
+        shown = stats.user_files[:8]
+        lines = [
+            f"**{file.name}** — {format_size(file.size)}"
+            + (f" · <t:{int(file.uploaded_at)}:R>" if file.uploaded_at else "")
+            for file in shown
+        ]
+        if len(stats.user_files) > len(shown):
+            lines.append(f"-# …and {len(stats.user_files) - len(shown):,} more")
+        container.add_item(discord.ui.TextDisplay("\n".join(lines)))
+
+        container.add_item(
+            discord.ui.Separator(spacing=discord.SeparatorSpacing.small)
+        )
+        container.add_item(
+            discord.ui.TextDisplay(self._stats_footer(elapsed, stats.generated_at))
+        )
+
+        folder_url = _button_url(
+            f"{config.base_url}/public/{PUBLIC_FOLDER}/{folder}"
+        )
+        if folder_url:
+            container.add_item(
+                discord.ui.ActionRow(
+                    _link_button("Open their uploads", folder_url, emoji="📁")
+                )
+            )
+
+        await ctx.send(view=SimpleLayout(container))
+
+    @uploadstats.command(
+        name="recent",
+        aliases=["latest"],
+        description="Show the newest uploads.",
+    )
+    @commands.guild_only()
+    @unified_cooldown(10)
+    async def uploadstats_recent(self, ctx: commands.Context) -> None:
+        """Show the ten most recent uploads across everyone."""
+        config = DriveConfig.from_env()
+        if config is None:
+            await self._error(
+                ctx,
+                "Slimey Drive isn't configured, so there are no upload stats "
+                "to show.",
+            )
+            return
+
+        started = time.perf_counter()
+        async with ctx.typing():
+            stats = await upload_stats(limit=10)
+        elapsed = (time.perf_counter() - started) * 1000
+        if stats is None:
+            await self._error(
+                ctx,
+                "I couldn't reach Slimey Drive just now — try again in a moment.",
+            )
+            return
+
+        container = discord.ui.Container(accent_color=EMBED_COLOR)
+        container.add_item(
+            discord.ui.TextDisplay(
+                f"# 📤 Recent uploads\n"
+                f"-# {stats.files_total:,} file(s) from "
+                f"{stats.uploaders_total:,} uploader(s) in total"
+            )
+        )
+        container.add_item(
+            discord.ui.Separator(spacing=discord.SeparatorSpacing.small)
+        )
+
+        if stats.recent:
+            lines = [
+                f"**{file.name}** — {file.user} · {format_size(file.size)}"
+                + (f" · <t:{int(file.uploaded_at)}:R>" if file.uploaded_at else "")
+                for file in stats.recent
+            ]
+            container.add_item(discord.ui.TextDisplay("\n".join(lines)))
+        else:
+            container.add_item(discord.ui.TextDisplay("No uploads yet."))
+
+        container.add_item(
+            discord.ui.Separator(spacing=discord.SeparatorSpacing.small)
+        )
+        container.add_item(
+            discord.ui.TextDisplay(self._stats_footer(elapsed, stats.generated_at))
+        )
+
+        folder_url = _button_url(f"{config.base_url}/public/{PUBLIC_FOLDER}")
+        if folder_url:
+            container.add_item(
+                discord.ui.ActionRow(
+                    _link_button("Open uploads folder", folder_url, emoji="📁")
+                )
+            )
+
+        await ctx.send(view=SimpleLayout(container))
+
+    @uploadstats.command(
+        name="here",
+        aliases=["guild", "server"],
+        description="Show only this server's members on the leaderboard.",
+    )
+    @commands.guild_only()
+    @unified_cooldown(10)
+    async def uploadstats_here(self, ctx: commands.Context) -> None:
+        """Show the upload leaderboard filtered to this server's members.
+
+        Uploads are filed under the uploader's Discord username, so the filter
+        is a username match against the members the bot can see. A member who
+        renamed themselves after uploading stays under the old folder and will
+        not appear here — `user` with their old name still finds those files.
+        """
+        config = DriveConfig.from_env()
+        if config is None:
+            await self._error(
+                ctx,
+                "Slimey Drive isn't configured, so there are no upload stats "
+                "to show.",
+            )
+            return
+
+        folders: dict[str, discord.Member] = {}
+        for member in ctx.guild.members:
+            if member.bot:
+                continue
+            folders.setdefault(_bucket_user(member.name), member)
+
+        started = time.perf_counter()
+        async with ctx.typing():
+            stats = await upload_stats(limit=200)
+        elapsed = (time.perf_counter() - started) * 1000
+        if stats is None:
+            await self._error(
+                ctx,
+                "I couldn't reach Slimey Drive just now — try again in a moment.",
+            )
+            return
+
+        uploaders = [
+            uploader for uploader in stats.uploaders if uploader.name in folders
+        ]
+        if not uploaders:
+            await self._error(
+                ctx,
+                f"None of **{ctx.guild.name}**'s members are on the upload "
+                "leaderboard. Uploads are filed under the username used at "
+                "upload time, so a renamed account sits under its old name.",
+            )
+            return
+
+        files = sum(uploader.count for uploader in uploaders)
+        size = sum(uploader.size for uploader in uploaders)
+
+        container = discord.ui.Container(accent_color=EMBED_COLOR)
+        container.add_item(
+            discord.ui.TextDisplay(
+                f"# 📤 {ctx.guild.name}\n"
+                f"-# {files:,} file(s) · {format_size(size)} from "
+                f"{len(uploaders):,} of {stats.uploaders_total:,} uploader(s) "
+                "on the drive"
+            )
+        )
+        container.add_item(
+            discord.ui.Separator(spacing=discord.SeparatorSpacing.small)
+        )
+
+        lines = []
+        for rank, uploader in enumerate(uploaders[:10], 1):
+            medal = "👑" if rank == 1 else f"`{rank}.`"
+            member = folders.get(uploader.name)
+            who = f"**{member.display_name}**" if member else f"**{uploader.name}**"
+            lines.append(
+                f"{medal} {who} — {uploader.count:,} file(s) · "
+                f"{format_size(uploader.size)}"
+            )
+        if len(uploaders) > len(lines):
+            lines.append(f"-# …and {len(uploaders) - len(lines):,} more")
+        container.add_item(discord.ui.TextDisplay("\n".join(lines)))
+
+        container.add_item(
+            discord.ui.Separator(spacing=discord.SeparatorSpacing.small)
+        )
+        footer = self._stats_footer(elapsed, stats.generated_at)
+        if stats.truncated:
+            footer += "\n-# Only the drive's top 200 uploaders were checked."
+        container.add_item(discord.ui.TextDisplay(footer))
+
+        folder_url = _button_url(f"{config.base_url}/public/{PUBLIC_FOLDER}")
+        if folder_url:
+            container.add_item(
+                discord.ui.ActionRow(
+                    _link_button("Open uploads folder", folder_url, emoji="📁")
+                )
+            )
+
         await ctx.send(view=SimpleLayout(container))
 
 

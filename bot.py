@@ -27,6 +27,7 @@ from utils.core.economy_scope import install_interaction_scope
 from utils.core.http_session import close_shared_session
 from utils.core.settings import (
     BOT_ADMINS_KEY,
+    BUILDER_USERS_KEY,
     COMMAND_LOG_EXCLUDED_KEY,
     CRASH_ADMINS_KEY,
 )
@@ -281,6 +282,11 @@ class DiscordBot(commands.Bot):
         #: persisted under :data:`CRASH_ADMINS_KEY` and managed with
         #: ``!admin crashadmin add|remove``.
         self.crash_admin_ids: set[int] = set()
+        #: User IDs allowed to use `!buildcommand` without Administrator in the
+        #: server. Persisted under :data:`BUILDER_USERS_KEY` and managed with
+        #: ``!admin builder allow|deny``. Separate from the admin list so the
+        #: grant covers the command builder only.
+        self.builder_user_ids: set[int] = set()
         # Per-interaction guardrail cache so centralized tree checks and per-cog
         # interaction_check don't duplicate DB work or send double responses.
         self._guardrail_status: dict[int, tuple[float, bool]] = {}
@@ -432,6 +438,46 @@ class DiscordBot(commands.Bot):
             return False
         self.crash_admin_ids.discard(user_id)
         await self._persist_crash_admins()
+        return True
+
+    async def _load_builder_users(self) -> None:
+        """Read the persisted command-builder allowlist into memory."""
+        settings = getattr(self, "dash_settings", None)
+        if settings is None:
+            return
+        stored = settings.stored(BUILDER_USERS_KEY)
+        ids: set[int] = set()
+        if isinstance(stored, (list, tuple, set)):
+            for value in stored:
+                try:
+                    ids.add(int(value))
+                except (TypeError, ValueError):
+                    continue
+        self.builder_user_ids = ids
+
+    async def _persist_builder_users(self) -> None:
+        """Write :attr:`builder_user_ids` back to the settings store."""
+        settings = getattr(self, "dash_settings", None)
+        if settings is None:
+            raise RuntimeError("the settings store isn't ready yet")
+        await settings.set_value(BUILDER_USERS_KEY, sorted(self.builder_user_ids))
+
+    async def add_builder_user(self, user_id: int) -> bool:
+        """Let *user_id* use `!buildcommand` without server admin."""
+        user_id = int(user_id)
+        if user_id in self.builder_user_ids:
+            return False
+        self.builder_user_ids.add(user_id)
+        await self._persist_builder_users()
+        return True
+
+    async def remove_builder_user(self, user_id: int) -> bool:
+        """Revoke *user_id*'s builder access. False if it wasn't set."""
+        user_id = int(user_id)
+        if user_id not in self.builder_user_ids:
+            return False
+        self.builder_user_ids.discard(user_id)
+        await self._persist_builder_users()
         return True
 
     # -- developer-channel command log -------------------------------------
@@ -654,6 +700,52 @@ class DiscordBot(commands.Bot):
             return "!"
         return await self.database.get_prefix(message.guild.id) or "!"
 
+    def _is_reply_to_bot(self, message: discord.Message) -> bool:
+        """Whether this message is a reply to one of the bot's own messages."""
+        if self.user is None or message.reference is None:
+            return False
+        resolved = message.reference.resolved
+        if not isinstance(resolved, discord.Message):
+            resolved = message.reference.cached_message
+        return isinstance(resolved, discord.Message) and resolved.author.id == self.user.id
+
+    async def on_message(self, message: discord.Message) -> None:
+        """Answer an explicit tag with this server's prefix, then run commands.
+
+        A bare ``@bot`` in a normal chat message is a prefix question, but a
+        reply to the bot also carries an implicit mention. Only an explicit
+        mention should answer with the prefix; replies must stay quiet. A
+        mention used *as* the prefix (``@bot help``) is already a command and
+        must reach the command handler untouched.
+        """
+        if message.author.bot:
+            return
+
+        if (
+            self.user is not None
+            and self.user in message.mentions
+            and not self._is_reply_to_bot(message)
+        ):
+            try:
+                # ``@bot help`` is a command, not a prefix question. Every
+                # other tag answers, even inside a longer message or a command
+                # that merely mentions the bot.
+                mention_prefix = message.content.lstrip().startswith(
+                    (f"<@{self.user.id}>", f"<@!{self.user.id}>")
+                )
+                ctx = await self.get_context(message)
+                if not ctx.valid or not mention_prefix:
+                    prefix = await self.get_prefix(message)
+                    await message.channel.send(
+                        f"My prefix here is `{prefix}`. Try `{prefix}help`."
+                    )
+            except discord.HTTPException:
+                self.logger.debug("Could not answer a mention", exc_info=True)
+            except Exception:
+                self.logger.exception("Could not read the prefix for a mention")
+
+        await self.process_commands(message)
+
     def add_command(self, command: commands.Command, /) -> None:  # type: ignore[override]
         """Register a command, dropping its slash form if Discord's tree is full.
 
@@ -850,6 +942,12 @@ class DiscordBot(commands.Bot):
             if self.crash_admin_ids:
                 self.logger.info(
                     f"Loaded {len(self.crash_admin_ids)} crash admin(s) from settings."
+                )
+            await self._load_builder_users()
+            if self.builder_user_ids:
+                self.logger.info(
+                    f"Loaded {len(self.builder_user_ids)} command builder user(s) "
+                    "from settings."
                 )
             await self._load_command_log_exclusions()
             if self.command_log_excluded_guilds:

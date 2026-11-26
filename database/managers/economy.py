@@ -345,11 +345,13 @@ class EconomyMixin(BaseManager):
         - All loans, bounties, and payments cleared
         - All game history and sessions cleared
         - All VIP/rakeback data cleared
-        - All social currency (reputation, sobs, etc.) cleared
+        - The charity pot emptied (its claim rules are kept)
         - All crypto assets and prices cleared
         - All transfer tracking and suspicious activity cleared
 
         Preserved (NOT wiped):
+        - Reaction tallies: reputation, sobs, clowns, skulls, flames, hearts
+          and tomatoes
         - Bot configuration and server settings
         - Moderation data (punishments, jails, watchdog)
         - Command statistics and cooldowns
@@ -400,14 +402,6 @@ class EconomyMixin(BaseManager):
             "crypto_prices",
             # User economy data
             "user_economic_preferences",
-            # Social currencies
-            "reputation",
-            "sobs",
-            "skulls",
-            "flames",
-            "hearts",
-            "clowns",
-            "tomatoes",
             # VIP system
             "user_vip",
             "rakeback_balances",
@@ -416,29 +410,136 @@ class EconomyMixin(BaseManager):
             "economic_metrics_history",
         ]
 
+        # Cleared without dropping the row: the charity pot is emptied and its
+        # lifetime counters reset, while the admins' claim rules survive.
+        reset_only_tables = ["charity_funds"]
+        wiped_tables = economy_tables + reset_only_tables
+
         if dry_run:
             return {
                 "dry_run": True,
-                "wiped_tables": economy_tables,
-                "message": f"Would wipe {len(economy_tables)} economy tables",
+                "wiped_tables": wiped_tables,
+                "message": f"Would wipe {len(wiped_tables)} economy tables",
             }
 
-        async with self.async_sessionmaker() as session:
-            async with session.begin():
-                # SQLite has no TRUNCATE; delete each table's rows instead.
-                # Foreign-key checks are deferred so wipe order cannot trip them.
-                await session.execute(text("PRAGMA defer_foreign_keys=ON"))
+        async with self.engine.connect() as conn:
+            # SQLite has no TRUNCATE, so each table is dropped and recreated from
+            # the model instead (see :meth:`_reset_table`). Foreign-key
+            # enforcement is per connection and cannot be changed inside a
+            # transaction; the wipe clears every referencing table too, so it is
+            # switched off while the tables go and restored before the
+            # connection returns to the pool.
+            await conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
+            await conn.commit()
+            try:
                 for table_name in economy_tables:
-                    await session.execute(text(f"DELETE FROM {table_name}"))
+                    await self._reset_table(conn, table_name)
+                    logger.info("Economy wipe: emptied %s", table_name)
+                async with conn.begin():
+                    await conn.execute(
+                        update(CharityFund).values(
+                            balance=Decimal("0.00"),
+                            total_donated=Decimal("0.00"),
+                            total_claimed=Decimal("0.00"),
+                        )
+                    )
+            finally:
+                await conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+                await conn.commit()
 
-            # Re-initialize supply record
-            await self.initialize_supply_record()
+        # Re-initialize supply record
+        await self.initialize_supply_record()
 
         return {
             "dry_run": False,
-            "wiped_tables": economy_tables,
-            "message": f"Successfully wiped {len(economy_tables)} economy tables",
+            "wiped_tables": wiped_tables,
+            "message": f"Successfully wiped {len(wiped_tables)} economy tables",
         }
+
+    async def _reset_table(self, conn, table_name: str) -> None:
+        """Empty *table_name* by dropping and recreating it.
+
+        A row-by-row DELETE cannot finish in reasonable time on the biggest
+        tables: ``items`` in the live database holds ~43M rows, and deleting
+        them a page at a time measured ~3,000 rows/second, i.e. hours. Dropping
+        the table and running its own stored ``CREATE`` statements again -- in
+        one transaction, with foreign keys off for the wipe -- empties it
+        instantly and restores the exact deployed schema, including indexes the
+        ORM metadata does not declare.
+        """
+        async with conn.begin():
+            rows = (
+                await conn.exec_driver_sql(
+                    "SELECT sql FROM sqlite_master "
+                    "WHERE tbl_name = ? AND sql IS NOT NULL "
+                    "AND type IN ('table', 'index', 'trigger') "
+                    "ORDER BY type = 'table' DESC",
+                    (table_name,),
+                )
+            ).scalars().all()
+        if not rows:
+            # Table was never created here; fall back to deleting the rows.
+            await self._delete_all_rows(conn, table_name)
+            return
+
+        create_table, *extras = rows
+        async with conn.begin():
+            await conn.exec_driver_sql(f'DROP TABLE IF EXISTS "{table_name}"')
+            await conn.exec_driver_sql(create_table)
+            for statement in extras:
+                await conn.exec_driver_sql(statement)
+
+    #: Rows deleted per statement by the fallback :meth:`_delete_all_rows`. One
+    #: giant DELETE over a multi-gigabyte table writes gigabytes into the WAL and
+    #: holds SQLite's single write lock for minutes; if the wipe is interrupted
+    #: mid-statement the connection can keep that lock, and every other write in
+    #: the bot then fails with "database is locked". Small committed chunks keep
+    #: both the WAL and the lock hold short, and an interrupted wipe leaves the
+    #: database usable.
+    _WIPE_CHUNK_ROWS = 20_000
+
+    async def _delete_all_rows(self, conn, table_name: str) -> int:
+        """Delete every row of *table_name* in short, committed chunks.
+
+        Returns the number of rows removed. Chunks walk the primary key in
+        fixed-size ranges; a ``rowid IN (SELECT ... LIMIT n)`` form re-scans an
+        index for every chunk, which on the multi-million row ``items`` table
+        took minutes per chunk. Each chunk is its own transaction, so the write
+        lock is released between chunks and an interrupted wipe leaves the
+        database usable instead of pinned by one open transaction.
+        """
+        limit = self._WIPE_CHUNK_ROWS
+        async with conn.begin():
+            # Asked separately: the combined MIN/MAX select loses the rowid
+            # optimisation and scans the whole table.
+            first = await conn.exec_driver_sql(f"SELECT MIN(rowid) FROM {table_name}")
+            start = first.scalar()
+            if start is None:
+                return 0
+            last = await conn.exec_driver_sql(f"SELECT MAX(rowid) FROM {table_name}")
+            highest = last.scalar()
+
+        cleared = 0
+        while highest is not None and start <= highest:
+            end = start + limit - 1
+            async with conn.begin():
+                result = await conn.exec_driver_sql(
+                    f"DELETE FROM {table_name} WHERE rowid BETWEEN {start} AND {end}"
+                )
+                deleted = result.rowcount or 0
+            cleared += deleted
+            if deleted:
+                start = end + 1
+                continue
+            # Sparse primary keys: skip ahead to the next row that still exists.
+            async with conn.begin():
+                following = await conn.exec_driver_sql(
+                    f"SELECT MIN(rowid) FROM {table_name} WHERE rowid > {end}"
+                )
+                start = following.scalar()
+            if start is None:
+                break
+        return cleared
 
     async def reset_all_economy_cooldowns(self) -> dict[str, int]:
         """Clear every member's economy cooldowns, for all users at once.

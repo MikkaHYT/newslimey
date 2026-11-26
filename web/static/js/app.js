@@ -131,6 +131,65 @@ function renderRail() {
       )}" data-guild="${guild.id}">${inner}</a>`;
     })
     .join("");
+
+  if (!$("#guild-search-panel")?.classList.contains("hidden")) {
+    renderGuildSearchResults();
+  }
+}
+
+// ---------------------------------------------------------- server search
+function guildMatches(query) {
+  const needle = query.trim().toLowerCase();
+  const guilds = store.guilds || [];
+  return needle
+    ? guilds.filter((guild) => String(guild.name).toLowerCase().includes(needle))
+    : guilds;
+}
+
+function renderGuildSearchResults() {
+  const results = $("#guild-search-results");
+  if (!results) return;
+  const matches = guildMatches($("#guild-search-input")?.value || "");
+  if (!matches.length) {
+    results.innerHTML = `<div class="guild-search-empty">No servers match that search.</div>`;
+    return;
+  }
+  results.innerHTML = matches
+    .map((guild) => {
+      const inner = guild.icon
+        ? `<img class="avatar" src="${esc(guild.icon)}" width="26" height="26" alt="">`
+        : `<span class="avatar fallback" style="width:26px;height:26px;font-size:11px">${esc(
+            guild.name.slice(0, 2)
+          )}</span>`;
+      return `<button class="guild-search-item" type="button" data-guild="${guild.id}">
+        ${inner}
+        <span class="guild-search-name">${esc(guild.name)}</span>
+        <span class="tiny muted">${fmtNumber(guild.member_count)}</span>
+      </button>`;
+    })
+    .join("");
+  results.querySelectorAll("[data-guild]").forEach((item) => {
+    item.addEventListener("click", () => {
+      closeGuildSearch();
+      location.hash = `#/g/${item.dataset.guild}/chat`;
+    });
+  });
+}
+
+function openGuildSearch() {
+  const panel = $("#guild-search-panel");
+  if (!panel) return;
+  panel.classList.remove("hidden");
+  $("#guild-search-toggle")?.setAttribute("aria-expanded", "true");
+  const input = $("#guild-search-input");
+  if (input) input.value = "";
+  renderGuildSearchResults();
+  input?.focus();
+}
+
+function closeGuildSearch() {
+  $("#guild-search-panel")?.classList.add("hidden");
+  $("#guild-search-toggle")?.setAttribute("aria-expanded", "false");
 }
 
 function renderGuildHeader() {
@@ -218,6 +277,7 @@ async function renderRoute() {
   const view = $("#view");
   const app = $("#app");
   app.classList.remove("nav-open");
+  closeGuildSearch();
 
   if (currentCleanup) {
     try {
@@ -281,6 +341,7 @@ function showLogin(message = "") {
     clearInterval(statusTimer);
     statusTimer = null;
   }
+  closeGuildSearch();
   $("#app").classList.add("hidden");
   $("#boot").classList.add("hidden");
   $("#login").classList.remove("hidden");
@@ -347,6 +408,30 @@ async function boot() {
     socket?.close();
     if (statusTimer) clearInterval(statusTimer);
     showLogin("");
+  });
+
+  $("#guild-search-toggle")?.addEventListener("click", () => {
+    if ($("#guild-search-panel")?.classList.contains("hidden")) openGuildSearch();
+    else closeGuildSearch();
+  });
+  $("#guild-search-input")?.addEventListener("input", renderGuildSearchResults);
+  $("#guild-search-input")?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      $("#guild-search-results [data-guild]")?.click();
+    } else if (event.key === "Escape") {
+      closeGuildSearch();
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") closeGuildSearch();
+  });
+  document.addEventListener("click", (event) => {
+    const panel = $("#guild-search-panel");
+    if (!panel || panel.classList.contains("hidden")) return;
+    if (panel.contains(event.target)) return;
+    if ($("#guild-search-toggle")?.contains(event.target)) return;
+    closeGuildSearch();
   });
 
   window.addEventListener("hashchange", navigateAware);

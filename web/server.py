@@ -56,6 +56,24 @@ async def security_headers(request: web.Request, handler):
     return response
 
 
+@web.middleware
+async def asset_cache_headers(request: web.Request, handler):
+    """Make browsers revalidate the dashboard's scripts and styles.
+
+    Without a header here a browser may reuse an old ``app.js`` from its cache
+    after an update, while ``index.html`` (already ``no-cache``) is fresh —
+    which looks like a new button doing nothing.
+    """
+    response = await handler(request)
+    if (
+        request.path.startswith("/static/")
+        and isinstance(response, web.StreamResponse)
+        and not response.prepared
+    ):
+        response.headers.setdefault("Cache-Control", "no-cache")
+    return response
+
+
 async def index(request: web.Request) -> web.StreamResponse:
     return web.FileResponse(
         STATIC_DIR / "index.html",
@@ -87,7 +105,7 @@ async def status(request: web.Request) -> web.Response:
 def create_app(bot: Any, password: str) -> web.Application:
     app = web.Application(
         client_max_size=64 * 1024 * 1024,
-        middlewares=[security_headers],
+        middlewares=[security_headers, asset_cache_headers],
     )
     app["bot"] = bot
     app["started_at"] = time.time()

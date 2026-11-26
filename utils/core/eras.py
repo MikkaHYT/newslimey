@@ -23,12 +23,22 @@ _APP_EMOJIS_ATTR = "_era_application_emojis"
 #: emoji lives in the server (or as an application emoji); if it isn't there
 #: the caller simply shows no emoji.
 ERA_EMOJI_NAMES: dict[str, str] = {
+    # juicewrld.io's v1 era codes.
+    "JUTE": "jute",
+    "AFF": "afflictions",
+    "HIH": "hih999",
+    "JW999": "jw999",
+    "BDM": "bdm",
+    "ND": "nd",
+    "GBGR": "gbgr",
+    "WOD": "wod",
+    "DRFL": "drfl",
     "OUT": "jw3",
+    "POST": "post",
+    # The names juicewrldapi.com uses, still carried by the other cogs.
     "GB&GR": "gbgr",
     "GB&GR (AE)": "gbgr",
     "GB&GR (5YAE)": "gbgr",
-    "WOD": "wod",
-    "DRFL": "drfl",
     "DRFL (BTV)": "drfl",
     "LND": "lnd",
     "LND (5YAE)": "lnd",
@@ -40,8 +50,6 @@ ERA_EMOJI_NAMES: dict[str, str] = {
     "TPNE 2.0": "tpne",
     "TPP": "tpp",
     "TPP (EE)": "tpp",
-    "POST": "post",
-    "ND": "nd",
     "bdm": "bdm",
     "jw 999": "jw999",
     "HIH 999": "hih999",
@@ -60,11 +68,11 @@ ERA_ALIASES: dict[str, str] = {
     "jw 3": "OUT",
     "out": "OUT",
     # Goodbye & Good Riddance
-    "gbgr": "GB&GR",
-    "gb&gr": "GB&GR",
-    "goodbye": "GB&GR",
-    "goodbye and good riddance": "GB&GR",
-    "goodbye & good riddance": "GB&GR",
+    "gbgr": "GBGR",
+    "gb&gr": "GBGR",
+    "goodbye": "GBGR",
+    "goodbye and good riddance": "GBGR",
+    "goodbye & good riddance": "GBGR",
     # Death Race For Love
     "drfl": "DRFL",
     "death race": "DRFL",
@@ -75,37 +83,39 @@ ERA_ALIASES: dict[str, str] = {
     "wrld": "WOD",
     "wrld on drugs": "WOD",
     "world on drugs": "WOD",
-    # Legends Never Die
-    "lnd": "LND",
-    "legends never die": "LND",
-    # Fighting Demons
-    "fd": "FD",
-    "fighting demons": "FD",
-    # The Party Never Ends / The Pre-Party
-    "tpne": "TPNE",
-    "the party never ends": "TPNE",
-    "tpp": "TPP",
-    "the pre party": "TPP",
-    "the pre-party": "TPP",
-    "the preparty": "TPP",
-    # Posthumous
+    # Everything after 2019 is one Posthumous era on juicewrld.io.
+    "lnd": "POST",
+    "legends never die": "POST",
+    "fd": "POST",
+    "fighting demons": "POST",
+    "tpne": "POST",
+    "the party never ends": "POST",
+    "tpp": "POST",
+    "the pre party": "POST",
+    "the pre-party": "POST",
+    "the preparty": "POST",
     "post": "POST",
     "posthumous": "POST",
     # Earlier eras
     "nd": "ND",
     "nothings different": "ND",
     "nothing's different": "ND",
-    "bdm": "bdm",
-    "bingedrinkingmusic": "bdm",
-    "jute": "jute",
-    "juiced up the ep": "jute",
-    "999": "jw 999",
-    "jw 999": "jw 999",
-    "juice wrld 999": "jw 999",
-    "hih 999": "HIH 999",
-    "heartbroken in hollywood": "HIH 999",
-    "afflictions": "afflictions",
-    "mainstream": "Mainstream",
+    "bdm": "BDM",
+    "bingedrinkingmusic": "BDM",
+    "jute": "JUTE",
+    "juiced up the ep": "JUTE",
+    "999": "JW999",
+    "jw999": "JW999",
+    "jw 999": "JW999",
+    "juice wrld 999": "JW999",
+    "juicewrld 9 9 9": "JW999",
+    "hih": "HIH",
+    "hih 999": "HIH",
+    "heartbroken in hollywood": "HIH",
+    "aff": "AFF",
+    "affliction": "AFF",
+    "afflictions": "AFF",
+    "mainstream": "POST",
 }
 
 
@@ -123,22 +133,26 @@ def resolve_era(query: str, eras: Iterable[dict[str, Any]] | None = None) -> str
     if not key:
         return None
 
+    era_list = list(eras or [])
+
+    # The catalogue's own code, slug, name and short name win over the
+    # hand-written aliases: those only exist to catch spellings the API does
+    # not know, and a real era should always resolve to itself.
+    for era in era_list:
+        for field in ("code", "slug", "name", "shortName"):
+            if _normalize(str(era.get(field) or "")) == key:
+                return str(era.get("code") or era.get("slug") or era.get("name"))
+
     for alias, name in ERA_ALIASES.items():
         if _normalize(alias) == key:
             return name
 
-    era_list = list(eras or [])
     if era_list:
         for era in era_list:
             name = str(era.get("name") or "")
-            description = str(era.get("description") or "")
-            if _normalize(name) == key or _normalize(description) == key:
-                return name
-        for era in era_list:
-            name = str(era.get("name") or "")
-            description = str(era.get("description") or "")
-            if key in _normalize(name) or key in _normalize(description):
-                return name
+            short = str(era.get("shortName") or "")
+            if key in _normalize(name) or key in _normalize(short):
+                return str(era.get("code") or era.get("slug") or name)
         for alias, name in ERA_ALIASES.items():
             if _normalize(alias).startswith(key) or key.startswith(_normalize(alias)):
                 return name

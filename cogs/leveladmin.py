@@ -23,6 +23,7 @@
     !admin deny <id>                remove them from it
     !admin admins                   list the IDs that were added
     !admin crashadmin add|remove <id>  who may use !crashadmin (and nothing else)
+    !admin builder allow|deny <id>     who may use !buildcommand without admin
     !admin crashadmin               list the crash panel's own admins
     !admin logs                     which servers are left out of the command log
     !admin logs exclude <id>        stop logging one server's commands
@@ -596,6 +597,7 @@ class Admin(commands.Cog):
                 f"-# `{PREFIX}admin resetstatus` · back to the rotating status\n"
                 f"-# `{PREFIX}admin allow|deny <id>` · add or remove a bot admin\n"
                 f"-# `{PREFIX}admin crashadmin add|remove <id>` · crash panel access\n"
+                f"-# `{PREFIX}admin builder allow|deny <id>` · builder without admin\n"
                 f"-# `{PREFIX}admin logs exclude|include <id>` · command log\n"
                 f"-# `{PREFIX}admin panel [member]` · edit balances, XP, jobs, items"
             )
@@ -1139,6 +1141,115 @@ class Admin(commands.Cog):
     async def crashadmin_list(self, ctx: commands.Context) -> None:
         """Show the user IDs that can use the crash panel."""
         await self._show_crash_admins(ctx)
+
+    # ------------------------------------------------------------------
+    # Command builder access
+    # ------------------------------------------------------------------
+    def _builder_ids(self) -> set[int]:
+        return set(getattr(self.bot, "builder_user_ids", None) or set())
+
+    async def _show_builders(self, ctx: commands.Context) -> None:
+        """The builder allowlist, plus how to change it."""
+        added = sorted(self._builder_ids())
+        if added:
+            body = "\n".join(f"> <@{user_id}> · `{user_id}`" for user_id in added)
+        else:
+            body = "> No one has builder access beyond server administrators."
+        await ctx.send(
+            view=panel(
+                discord.ui.TextDisplay(
+                    f"# 🧱 Command builder access\n"
+                    f"{body}\n\n"
+                    f"-# Server administrators always have access. Add someone "
+                    f"with `{PREFIX}admin builder allow <id>`, remove with "
+                    f"`{PREFIX}admin builder deny <id>`."
+                )
+            )
+        )
+
+    @admin.group(name="builder", aliases=("builders",), invoke_without_command=True)
+    async def builder(self, ctx: commands.Context) -> None:
+        """List who may use `!buildcommand` without server Administrator."""
+        await self._show_builders(ctx)
+
+    @builder.command(name="allow", aliases=("add",))
+    async def builder_allow(self, ctx: commands.Context, *, user: str = "") -> None:
+        """Let someone use the command builder without server Administrator.
+
+        Usage: `{PREFIX}admin builder allow @user`.
+        """
+        user_id = self._parse_id(user)
+        if user_id is None:
+            await ctx.send(
+                view=notice(
+                    f"Usage: `{PREFIX}admin builder allow <user id>` — paste "
+                    "their ID or mention them."
+                )
+            )
+            return
+        try:
+            added = await self.bot.add_builder_user(user_id)
+        except RuntimeError:
+            await ctx.send(
+                view=notice("The settings store isn't ready yet — try again.")
+            )
+            return
+        if not added:
+            await ctx.send(
+                view=notice(f"<@{user_id}> already has builder access.", emoji="ℹ️")
+            )
+            return
+        await ctx.send(
+            view=panel(
+                discord.ui.TextDisplay(
+                    f"# ✅ Builder access added\n"
+                    f"> <@{user_id}> can now use `{PREFIX}buildcommand` in any "
+                    "server, even without Administrator.\n"
+                    f"-# Remove it with `{PREFIX}admin builder deny {user_id}`."
+                ),
+                won=True,
+            )
+        )
+
+    @builder.command(name="deny", aliases=("remove", "revoke"))
+    async def builder_deny(self, ctx: commands.Context, *, user: str = "") -> None:
+        """Take the command builder back off someone.
+
+        Usage: `{PREFIX}admin builder deny @user`.
+        """
+        user_id = self._parse_id(user)
+        if user_id is None:
+            await ctx.send(
+                view=notice(
+                    f"Usage: `{PREFIX}admin builder deny <user id>` — paste "
+                    "their ID or mention them."
+                )
+            )
+            return
+        try:
+            removed = await self.bot.remove_builder_user(user_id)
+        except RuntimeError:
+            await ctx.send(
+                view=notice("The settings store isn't ready yet — try again.")
+            )
+            return
+        if not removed:
+            await ctx.send(
+                view=notice(
+                    f"<@{user_id}> isn't on the builder access list.", emoji="ℹ️"
+                )
+            )
+            return
+        await ctx.send(
+            view=panel(
+                discord.ui.TextDisplay(
+                    f"# 🚫 Builder access removed\n"
+                    f"> <@{user_id}> no longer has the command builder.\n"
+                    "-# Personal commands they already saved still run for them."
+                ),
+                won=True,
+            )
+        )
 
     # ------------------------------------------------------------------
     # The developer-channel command log

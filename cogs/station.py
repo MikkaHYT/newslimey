@@ -109,7 +109,7 @@ from typing import Any
 import aiohttp
 import discord
 import wavelink
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 from config import EMBED_COLOR, EMBED_COLORS, PREFIX
 from utils.core import eras, lavalink, radio
@@ -176,6 +176,10 @@ VOLUME_STEP = 10
 VOICE_TIMEOUT = 25
 #: How long the first pick after a switch may take before the station stays idle.
 SWITCH_PLAY_TIMEOUT = 45
+#: How often the station checks that its Lavalink session is actually alive.
+#: wavelink can leave a node looking connected long after its socket died, and
+#: nothing else notices until someone asks it to play.
+NODE_HEALTH_INTERVAL = 25
 #: How long a passing note in a station channel stays up, in seconds.
 NOTE_LIFETIME = 8
 #: How long anything other than a card may sit in the interface channel before
@@ -387,6 +391,9 @@ class StationPlayer:
         self.channel_id: int | None = None
         self.invoker_id: int | None = None
         self.message: discord.Message | None = None
+        #: The voice channel the station was last on, kept so a dead Lavalink
+        #: session can be rejoined without asking the member to run a command.
+        self.voice_channel_id: int | None = None
         self.current: radio.Track | None = None
         self.queue: list[radio.Track] = []
         #: Back and forward, the way a browser does it: ``history`` is what
@@ -494,8 +501,78 @@ class StationPlayer:
             return False
         # The station decides when to sign off, not a node-side timer.
         self.voice.inactive_timeout = None
+        self.voice_channel_id = channel.id
         if abs(self.volume - 1.0) > 0.001:
             await self.voice.set_volume(int(self.volume * 100))
+        return True
+
+    async def recover(self) -> bool:
+        """Come back after the Lavalink session died under the player.
+
+        An expired session takes every player on its node with it and leaves
+        this station holding a disconnected ``wavelink.Player``. The channel
+        and the song are remembered here, so the station can rejoin, put the
+        filters and volume back, and resume the track where it was — no restart
+        and no member running a command.
+        """
+        if self.voice is not None and getattr(self.voice, "connected", False):
+            return True
+
+        guild = self.bot.get_guild(self.guild_id)
+        if guild is None:
+            return False
+        channel = (
+            guild.get_channel(self.voice_channel_id)
+            if self.voice_channel_id is not None
+            else None
+        )
+        if not isinstance(channel, discord.VoiceChannel):
+            return False
+
+        track = self.current
+        position = self.position() if track is not None else 0.0
+        # The clock kept running while the session was down, so an outage must
+        # not push playback past the end of the song.
+        if track is not None and track.duration:
+            position = min(position, max(0.0, track.duration - 3.0))
+        was_paused = self.paused
+
+        # The stale player may still be registered as the guild's voice client,
+        # which would make a plain ``connect`` hand back the dead one.
+        self.voice = None
+        if not await self.connect(channel, self.invoker_id):
+            return False
+        await self._apply_filters()
+
+        if track is not None:
+            played = await self.play(
+                track,
+                push_history=False,
+                seek=position,
+                reset_future=False,
+            )
+            if played and was_paused:
+                try:
+                    await self.voice.pause(True)
+                except Exception:
+                    logger.exception("radio could not restore its paused state")
+                else:
+                    self.paused = True
+                    self._position_base = position
+                    self._started_at = None
+                    await self.refresh()
+            return played
+
+        if self.queue:
+            await self.advance()
+        elif self.autoplay:
+            # A parked station that was between songs when the node died has
+            # nothing to replay, so it is seeded like a fresh park instead.
+            seed = await self.cog._seed_track()
+            if seed is not None:
+                await self.play(seed)
+            else:
+                await self.advance()
         return True
 
     # -- playback --------------------------------------------------------
@@ -1589,8 +1666,15 @@ class Station(commands.Cog):
         self._pending_searches: dict[tuple[int, int], dict[str, Any]] = {}
         #: Interface channels are synced once per start, after the cache is up.
         self._interfaces_ready = False
+        #: Whether the health loop has seen the node up, so a recovery happens
+        #: on the transition instead of on every check.
+        self._node_was_ready = False
+        #: Serializes recoveries: the node-ready event and the health loop can
+        #: both notice the outage, and two joins would fight over the channel.
+        self._recovery_lock = asyncio.Lock()
 
     async def cog_unload(self) -> None:
+        self._node_health.cancel()
         for player in list(self.players.values()):
             await player.teardown()
         self.players.clear()
@@ -1830,7 +1914,9 @@ class Station(commands.Cog):
     async def _restore_stations(self) -> None:
         """Bring every parked 24/7 station back up. Safe to call again."""
         settings = self._station_settings()
-        if settings is None:
+        if settings is None or not lavalink.ready():
+            # Joining without a node leaves a voice client the station cannot
+            # use; the health loop calls this again once the node is back.
             return
         for guild in list(self.bot.guilds):
             voice_id = parked_voice_id(settings, guild.id)
@@ -1849,6 +1935,44 @@ class Station(commands.Cog):
                 continue
             if not await self._bring_station_up(guild, channel):
                 logger.warning("Could not park the station in %s", channel.id)
+
+    async def _recover_players(self) -> None:
+        """Rejoin and resume every station left dead by a Lavalink outage.
+
+        Runs on node-ready and whenever the health loop sees the node come
+        back. A station that is still connected is left alone; one that was
+        only ever idle (no track, no queue, not parked) has nothing to restore
+        and is simply cleaned up.
+        """
+        if not lavalink.ready():
+            return
+        async with self._recovery_lock:
+            await self._recover_each_player()
+
+    async def _recover_each_player(self) -> None:
+        """Rejoin every dead station; called with the recovery lock held."""
+        for player in list(self.players.values()):
+            if player.voice is not None and getattr(player.voice, "connected", False):
+                continue
+            if player.voice_channel_id is None:
+                continue
+            if player.current is None and not player.queue and not player.persistent:
+                player.voice = None
+                continue
+            try:
+                await asyncio.wait_for(
+                    player.recover(), timeout=VOICE_TIMEOUT + SWITCH_PLAY_TIMEOUT
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "the station in guild %s timed out rejoining after the node came back",
+                    player.guild_id,
+                )
+            except Exception:
+                logger.exception(
+                    "the station in guild %s could not rejoin after the node came back",
+                    player.guild_id,
+                )
 
     # -- the interface channel --------------------------------------------
     def interface_channel_id(self, guild_id: int) -> int | None:
@@ -2466,13 +2590,43 @@ class Station(commands.Cog):
         # hold up the rest of start-up, and the station reports it when someone
         # actually asks it to play.
         self.bot.loop.create_task(self._connect_node())
-        if self.bot.is_ready():
-            await self._restore_stations()
+        await self._restore_stations()
+        if not self._node_health.is_running():
+            self._node_health.start()
 
     async def _connect_node(self) -> None:
         """Bring the Lavalink node up, or say why the station will stay quiet."""
         if not await lavalink.connect(self.bot):
             logger.warning("No Lavalink node is available; the station cannot play")
+
+    @tasks.loop(seconds=NODE_HEALTH_INTERVAL)
+    async def _node_health(self) -> None:
+        """Bring the station back by itself when its Lavalink session dies.
+
+        wavelink's node status is not enough to trust: a websocket that dies
+        with an unhandled error leaves the node marked CONNECTED and no
+        reconnect running, which is why the bot used to need a restart. The
+        supervisor probes the session and reconnects, then replays whatever was
+        on so nobody has to ask again.
+        """
+        await self.bot.wait_until_ready()
+        try:
+            up = await lavalink.ensure_connected(self.bot)
+        except Exception:
+            logger.exception("the Lavalink health check failed")
+            return
+        if not up:
+            self._node_was_ready = False
+            return
+        was_ready = self._node_was_ready
+        self._node_was_ready = True
+        # Recovering is idempotent — a station whose voice is still connected
+        # is skipped — so it runs every tick: when the health loop moves the
+        # pool back off a fallback node the players on that node die after the
+        # new node was already ready, and this tick is what rejoins them.
+        await self._recover_players()
+        if not was_ready:
+            await self._restore_stations()
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
@@ -2482,9 +2636,37 @@ class Station(commands.Cog):
 
     @commands.Cog.listener()
     async def on_wavelink_node_ready(self, payload: wavelink.NodeReadyEventPayload) -> None:
-        """A node came up: say so, and bring the parked stations with it."""
-        logger.info("Lavalink node %s is ready", payload.node.identifier)
+        """A node came up: bring back what was playing, then parked stations."""
+        logger.info(
+            "Lavalink node %s is ready%s",
+            payload.node.identifier,
+            " (session resumed)" if payload.resumed else "",
+        )
+        self._node_was_ready = True
+        await self._recover_players()
         await self._restore_stations()
+
+    @commands.Cog.listener()
+    async def on_wavelink_node_closed(self, node: Any, players: Any) -> None:
+        """The node went away; the health loop is what brings it back."""
+        logger.warning(
+            "Lavalink node %s closed; the station will reconnect on its own",
+            getattr(node, "identifier", "?"),
+        )
+        self._node_was_ready = False
+
+    @commands.Cog.listener()
+    async def on_wavelink_track_stuck(
+        self, payload: wavelink.TrackStuckEventPayload
+    ) -> None:
+        """A track stalled mid-stream: skip it instead of sitting in silence."""
+        player = self._station_for(payload.player)
+        logger.warning(
+            "Lavalink stalled on %r; moving on", getattr(payload.track, "title", "?")
+        )
+        if player is None:
+            return
+        await player.skip()
 
     @commands.Cog.listener()
     async def on_wavelink_track_end(self, payload: wavelink.TrackEndEventPayload) -> None:

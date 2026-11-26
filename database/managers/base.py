@@ -437,6 +437,10 @@ class BaseManager:
             "cannot connect",
             "unexpectedly closed",
             "peer closed",
+            # SQLite's write lock is held by another connection for a moment:
+            # worth a short backoff rather than failing the command outright.
+            "database is locked",
+            "table is locked",
         )
         return any(marker in msg for marker in markers)
 

@@ -6,7 +6,7 @@
     <meta name="theme-color" content="#0b0d12" />
     <title>Slimey · Dashboard</title>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="/static/css/app.css" />
+    <link rel="stylesheet" href="/static/css/app.css?v=20261125" />
   </head>
   <body>
     <div id="boot" class="boot">
@@ -46,6 +46,12 @@
             <circle cx="14.6" cy="10.2" r="1.2" fill="currentColor"/>
           </svg>
         </a>
+        <button class="rail-search" id="guild-search-toggle" type="button" title="Search servers" aria-label="Search servers" aria-expanded="false" aria-controls="guild-search-panel">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="6.5"/>
+            <path d="m20 20-4-4"/>
+          </svg>
+        </button>
         <div class="rail-divider"></div>
         <div id="guild-rail" class="rail-guilds"></div>
       </aside>
@@ -77,9 +83,20 @@
       </main>
     </div>
 
+    <div id="guild-search-panel" class="guild-search hidden">
+      <div class="searchbar" style="max-width:none">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="6.5"/>
+          <path d="m20 20-4-4"/>
+        </svg>
+        <input id="guild-search-input" type="text" placeholder="Search servers…" autocomplete="off" spellcheck="false" aria-label="Search servers">
+      </div>
+      <div id="guild-search-results" class="guild-search-results"></div>
+    </div>
+
     <div id="toasts" class="toasts" role="status"></div>
     <div id="modal" class="modal hidden" role="dialog" aria-modal="true"></div>
 
-    <script type="module" src="/static/js/app.js"></script>
+    <script type="module" src="/static/js/app.js?v=20261125"></script>
   </body>
 </html>

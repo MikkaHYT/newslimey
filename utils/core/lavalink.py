@@ -74,6 +74,14 @@ NODES: list[dict[str, str]] = [
 #: ten seconds; a shorter wait would hand the station to the local backup, which
 #: cannot stream bot-gated music.
 NODE_CONNECT_TIMEOUT = 30.0
+#: Seconds Lavalink keeps a session resumable after the websocket drops.
+#: wavelink's default (60) is short enough that a network blip outlasts it: the
+#: session is destroyed, every player on it is lost, and the station needs a
+#: restart to come back. Ten minutes rides out ordinary outages without the
+#: bot-side reconnect loop having to win the race.
+RESUME_TIMEOUT = 600
+#: How long a node gets to answer a health probe before it is treated as dead.
+PROBE_TIMEOUT = 8.0
 
 #: YouTube Music — the widest catalogue for a name search.
 DEFAULT_SOURCE = "ytmsearch:"
@@ -149,42 +157,122 @@ def _connected(node: Any) -> bool:
     return getattr(node, "status", None) is status.CONNECTED
 
 
+def _pool_nodes() -> list[Any]:
+    """Every node the pool knows about, connected or not."""
+    nodes = wavelink.Pool.nodes
+    return list(nodes.values()) if hasattr(nodes, "values") else list(nodes)
+
+
 def ready() -> bool:
     """Whether at least one node is connected and usable."""
-    nodes = wavelink.Pool.nodes
-    values = nodes.values() if hasattr(nodes, "values") else nodes
-    return any(_connected(node) for node in values)
+    return any(_connected(node) for node in _pool_nodes())
 
 
-async def connect(client: Any) -> bool:
-    """Connect the pool to :data:`NODES`, once per process.
+def _socket_open(node: Any) -> bool:
+    """Whether the node's websocket still has a live socket.
 
-    ``wavelink.Pool`` is process-wide, so a cog reload finds the nodes already
-    connected and leaves them alone rather than stacking a second websocket on
-    top of the first. The entries are tried in order and the first one that
-    answers is the node the station stays on: a backup is only connected to
-    when the main node is down, never alongside it, so players are not split
-    across two nodes and the radio does not half-work on a flaky one. ``False``
-    means nothing could be reached, which callers report instead of pretending
-    the station is on air.
+    wavelink leaves a node marked CONNECTED when its keep-alive task dies with
+    an unhandled socket error: nothing updates the status and nothing starts a
+    reconnect, so the node looks fine while every player on it is silent. The
+    socket is the only place that failure is visible, so it is checked here.
     """
-    if wavelink.Pool.nodes:
-        # Something is already in the pool: it is either connected or already
-        # reconnecting by itself, and a second node on top would only stack
-        # another websocket beside it.
+    websocket = getattr(node, "_websocket", None)
+    socket = getattr(websocket, "socket", None)
+    if socket is None:
+        # Already cleaned up or not opened yet; the REST probe decides.
         return True
+    return not getattr(socket, "closed", False)
 
-    for entry in NODES:
-        node = wavelink.Node(
-            identifier=entry.get("identifier") or "main",
-            uri=entry["uri"],
-            password=entry["password"],
-            # The station signs itself off; Lavalink's own inactivity timer
-            # would otherwise fire while a parked 24/7 station is simply idle.
-            inactive_player_timeout=None,
+
+async def _probe(node: Any) -> bool:
+    """Whether the node can still serve its session, not just its REST port.
+
+    ``/v4/info`` answers even after a session has expired, so a cheap request
+    that is scoped to the session (its player list) is used instead: a dead
+    session gets a 404 and this returns False.
+    """
+    try:
+        await asyncio.wait_for(node.fetch_players(), timeout=PROBE_TIMEOUT)
+        return True
+    except Exception as error:
+        logger.info(
+            "Lavalink node %s failed its health check: %s",
+            getattr(node, "identifier", "?"),
+            error,
         )
+        return False
+
+
+async def healthy(node: Any) -> bool:
+    """Whether ``node`` is connected and its session still works."""
+    if not _connected(node) or not _socket_open(node):
+        return False
+    if await _probe(node):
+        return True
+    # One retry: a probe can lose a race with a reconnect that is already in
+    # progress, and dropping a healthy node would cost every player on it.
+    await asyncio.sleep(1.0)
+    return await _probe(node)
+
+
+async def _close_node(node: Any, *, eject: bool = False) -> None:
+    """Close a node, keeping it in the pool unless ``eject`` is set.
+
+    A node left in the pool is what ``Pool.reconnect`` works from, so closing
+    alone is the normal case. Ejecting is the last resort: ``Pool.connect``
+    refuses an identifier the pool already holds, so a node that will not come
+    back has to be removed before a fresh connection to the same address can
+    be opened.
+    """
+    try:
+        if eject:
+            # ``eject`` arrived in wavelink 3.2.1; older builds only close,
+            # which still marks the node disconnected for the next attempt.
+            await node.close(eject=True)
+            return
+        closer = getattr(node, "disconnect", None) or node.close
+        await closer()
+    except Exception:
+        logger.debug(
+            "could not close Lavalink node %s",
+            getattr(node, "identifier", "?"),
+            exc_info=True,
+        )
+
+
+def _new_node(entry: dict[str, str]) -> Any:
+    return wavelink.Node(
+        identifier=entry.get("identifier") or "main",
+        uri=entry["uri"],
+        password=entry["password"],
+        # The station signs itself off; Lavalink's own inactivity timer would
+        # otherwise fire while a parked 24/7 station is simply idle.
+        inactive_player_timeout=None,
+        resume_timeout=RESUME_TIMEOUT,
+    )
+
+
+async def _wait_until_connected(nodes: list[Any]) -> bool:
+    """Poll until one of ``nodes`` has finished its handshake."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + NODE_CONNECT_TIMEOUT
+    while loop.time() < deadline:
+        if any(_connected(node) for node in nodes):
+            return True
+        await asyncio.sleep(0.2)
+    return False
+
+
+async def _open_first_node(client: Any) -> bool:
+    """Try each entry in :data:`NODES` that the pool does not already hold."""
+    taken = {getattr(node, "identifier", None) for node in _pool_nodes()}
+    for entry in NODES:
+        identifier = entry.get("identifier") or "main"
+        if identifier in taken:
+            continue
+        node = _new_node(entry)
         try:
-            # Bounded: a node that never answers must not stall start-up, and
+            # Bounded: a node that never answers must not stall the caller, and
             # must not keep the backup from being tried.
             await asyncio.wait_for(
                 wavelink.Pool.connect(nodes=[node], client=client),
@@ -192,12 +280,7 @@ async def connect(client: Any) -> bool:
             )
             # ``Pool.connect`` returns once the websocket is opened, not once
             # the handshake has finished, so the node is still CONNECTING here.
-            # Poll for it, otherwise a perfectly good node is reported as dead
-            # and the station refuses to play until the node-ready event fires.
-            loop = asyncio.get_running_loop()
-            deadline = loop.time() + NODE_CONNECT_TIMEOUT
-            while not _connected(node) and loop.time() < deadline:
-                await asyncio.sleep(0.2)
+            await _wait_until_connected([node])
         except Exception as error:
             logger.warning(
                 "Lavalink node %s (%s) did not answer: %s",
@@ -218,6 +301,144 @@ async def connect(client: Any) -> bool:
             await closer()
         except Exception:
             logger.debug("could not drop node %s", node.identifier, exc_info=True)
+    return False
+
+
+def _preferred_identifier() -> str:
+    """The node the station should be on whenever it can be reached."""
+    return NODES[0].get("identifier") or "main"
+
+
+async def _return_to_preferred(client: Any) -> bool:
+    """Move the pool off a fallback node, back to the first configured one.
+
+    Failover is one-way otherwise: the station lands on ``backup`` while
+    ``main`` is down and stays there for the rest of the process's life, even
+    after ``main`` answers again. That is not a neutral difference — the local
+    backup cannot stream bot-gated music, so a station parked on it fails every
+    track with ``Sign in to confirm you're not a bot``. The fallback's players
+    are therefore dropped only after the preferred node has actually connected,
+    so a still-unreachable main leaves the working node alone.
+    """
+    preferred = _preferred_identifier()
+    fallbacks = [
+        node
+        for node in _pool_nodes()
+        if getattr(node, "identifier", None) != preferred
+    ]
+    # A preferred entry left in the pool (disconnected, or the stale copy that
+    # was closed during failover) blocks ``Pool.connect`` for the same
+    # identifier, so it is ejected before a fresh connection is opened.
+    for node in _pool_nodes():
+        if getattr(node, "identifier", None) == preferred:
+            await _close_node(node, eject=True)
+    if not await _open_first_node(client):
+        # Nothing was opened. The fallback is still connected and healthy, and
+        # that ``False`` from ``_open_first_node`` only means every entry it
+        # was allowed to try was taken or unreachable.
+        return ready()
+    for node in fallbacks:
+        await _close_node(node, eject=True)
+    logger.info("Back on Lavalink node %s", preferred)
+    return ready()
+
+
+async def ensure_connected(client: Any) -> bool:
+    """Make sure a working node is connected, healing a dead pool.
+
+    A Lavalink session that expires leaves wavelink's node object in the pool,
+    marked CONNECTED or DISCONNECTED, with a dead socket and no reconnect left
+    running. ``connect`` used to trust any node being present and return early,
+    so the bot never recovered until it was restarted. This probes before it
+    trusts, closes the dead nodes (which keeps them in the pool and marks them
+    disconnected), asks wavelink to reconnect them, and only then tries the
+    next configured node. Safe to call on a timer.
+    """
+    nodes = _pool_nodes()
+    if nodes:
+        live = [node for node in nodes if _connected(node)]
+        on_fallback = None
+        for node in live:
+            if not await healthy(node):
+                continue
+            if getattr(node, "identifier", None) == _preferred_identifier():
+                return True
+            # Healthy, but not the node that can play bot-gated music. It is
+            # only given up once the preferred node has answered (below).
+            on_fallback = on_fallback or node
+        if on_fallback is not None:
+            return await _return_to_preferred(client)
+
+        if live:
+            logger.warning(
+                "Lavalink node session went stale (%s); reconnecting",
+                ", ".join(getattr(node, "identifier", "?") for node in live),
+            )
+        # ``Pool.reconnect`` only touches DISCONNECTED nodes, so a stale node
+        # still marked CONNECTED is closed first. Closing keeps it in the pool
+        # (no ``eject``), which is what makes reconnecting possible at all.
+        for node in nodes:
+            await _close_node(node)
+        try:
+            await asyncio.wait_for(
+                wavelink.Pool.reconnect(), timeout=NODE_CONNECT_TIMEOUT
+            )
+            if await _wait_until_connected(_pool_nodes()):
+                for node in _pool_nodes():
+                    if await healthy(node):
+                        logger.info("Reconnected to Lavalink node %s", node.identifier)
+                        return True
+        except Exception as error:
+            logger.warning("Lavalink reconnect failed: %s", error)
+
+        # Cancelling a node's handshake leaves it stuck in CONNECTING, and
+        # ``Pool.reconnect`` skips anything not DISCONNECTED: close it so the
+        # next health check can try again.
+        for node in _pool_nodes():
+            if not _connected(node):
+                await _close_node(node)
+
+    return await connect(client)
+
+
+async def connect(client: Any) -> bool:
+    """Connect the pool to :data:`NODES`, healing an existing pool first.
+
+    ``wavelink.Pool`` is process-wide, so a cog reload finds the nodes already
+    connected and leaves them alone rather than stacking a second websocket on
+    top of the first. The entries are tried in order and the first one that
+    answers is the node the station stays on: a backup is only connected to
+    when the main node is down, never alongside it, so players are not split
+    across two nodes and the radio does not half-work on a flaky one. ``False``
+    means nothing could be reached, which callers report instead of pretending
+    the station is on air.
+    """
+    nodes = _pool_nodes()
+    if nodes:
+        # Probe one node at a time: ``any(await healthy(node) ...)`` builds an
+        # async generator instead of testing anything, so every health check
+        # raised TypeError and the reconnect never ran.
+        on_fallback = None
+        for node in nodes:
+            if not (_connected(node) and await healthy(node)):
+                continue
+            if getattr(node, "identifier", None) == _preferred_identifier():
+                return True
+            on_fallback = on_fallback or node
+        if on_fallback is not None:
+            return await _return_to_preferred(client)
+        # The pool holds only dead nodes. None of them can be re-added under
+        # the same identifier, so they are ejected first; otherwise the bot
+        # could never open a new connection to ``main`` again.
+        for node in _pool_nodes():
+            await _close_node(node, eject=True)
+        if await _open_first_node(client):
+            return True
+        logger.error("Could not connect to any Lavalink node")
+        return False
+
+    if await _open_first_node(client):
+        return True
 
     logger.error("Could not connect to any Lavalink node")
     return False

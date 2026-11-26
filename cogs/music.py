@@ -34,7 +34,7 @@ from utils.core.groupbuys import (
 )
 from utils.embeds import Embeds
 from utils.guardrails import check_slash_guardrails
-from cogs.songinfo import SongInfoAPI
+from cogs.songinfo import SongInfoAPI, get_cover_url
 from cogs.covers import song_alt_names
 from itertools import product
 from difflib import SequenceMatcher
@@ -2710,8 +2710,7 @@ class Music(commands.Cog, name="Music"):
                 producers = song.get('producers')
                 engineers = song.get('engineers')
                 era_name = song.get('era', {}).get('name', 'N/A')
-                _image_url = song.get('image_url')
-                image_url = f'{JUICEWRLD_API}{_image_url}' if _image_url != '' else 'https://discord.com/example.png'
+                image_url = get_cover_url(song)
 
                 album = self.ALBUMS.get(era_name)
                 accent_color = int(album['color'].lstrip('#'), 16) if album else 0x2B2D31
@@ -2747,18 +2746,22 @@ class Music(commands.Cog, name="Music"):
                 producers, engineers, era_name, album, image_url,
                 session_downloads=None, session_edits=None
             ):
-                thumbnail = discord.ui.Section(
-                    accessory=discord.ui.Thumbnail(media=image_url)
+                header = discord.ui.TextDisplay(
+                    f'### {name}\n'
+                    f'-# Alt Name(s): **{', '.join(track_titles) if track_titles else 'N/A'}**\n'
+                    f'-# Engineer(s): **{engineers}**\n'
+                    f'-# Producer(s): **{producers}**'
                 )
-                thumbnail.add_item(
-                    discord.ui.TextDisplay(
-                        f'### {name}\n'
-                        f'-# Alt Name(s): **{', '.join(track_titles) if track_titles else 'N/A'}**\n'
-                        f'-# Engineer(s): **{engineers}**\n'
-                        f'-# Producer(s): **{producers}**'
+                if image_url:
+                    thumbnail = discord.ui.Section(
+                        accessory=discord.ui.Thumbnail(media=image_url)
                     )
-                )
-                self.add_item(thumbnail)
+                    thumbnail.add_item(header)
+                    self.add_item(thumbnail)
+                else:
+                    # A missing cover must not turn into a malformed thumbnail
+                    # URL: the card simply has no thumbnail.
+                    self.add_item(header)
                 self._add_separator()
 
                 # Everything below the header is metadata, and it only shows
@@ -2896,7 +2899,7 @@ class Music(commands.Cog, name="Music"):
                     omitted += bomit
                 else:
                     download = song.get('path')
-                    if download != '':
+                    if download:
                         ext = download.rsplit('.', 1)[-1].upper()
                         if remaining() >= 4:
                             rows.append(discord.ui.Separator())
@@ -3122,11 +3125,7 @@ class Music(commands.Cog, name="Music"):
             header.append(f'Sold with: {", ".join(entry.sold_with)}')
         header_text = "\n".join(header)
 
-        image_url = None
-        if song:
-            raw = song.get('image_url')
-            if raw:
-                image_url = raw if str(raw).startswith('http') else f'{JUICEWRLD_API}{raw}'
+        image_url = get_cover_url(song) if song else None
 
         if image_url:
             section = discord.ui.Section(accessory=discord.ui.Thumbnail(media=image_url))
@@ -3341,8 +3340,7 @@ class Music(commands.Cog, name="Music"):
             return None
 
         name = song.get("name") or "Unknown"
-        image_url = song.get("image_url") or ""
-        thumbnail = JUICEWRLD_API + image_url if image_url else None
+        thumbnail = get_cover_url(song)
 
         chunks: list[str] = []
         current = ""
@@ -3808,24 +3806,27 @@ class Music(commands.Cog, name="Music"):
             engineers = song.get('engineers', 'N/A')
             producers = song.get('producers', 'N/A')
             track_titles = [t for t in song.get('track_titles', []) if t != name]
-            image_url = song.get('image_url')
+            image_url = get_cover_url(song)
             era_name = song.get('era', {}).get('name', 'N/A')
             album = self.ALBUMS.get(era_name)
 
             timestamp = f'<t:{int(song['date_leaked_dt'].timestamp())}:R>'
 
-            section = discord.ui.Section(
-                accessory=discord.ui.Thumbnail(media=JUICEWRLD_API + image_url)
-            )
-            section.add_item(discord.ui.TextDisplay(
+            header = discord.ui.TextDisplay(
                 f'**{name}** - {timestamp}\n'
                 f'-# Era: **{album['name'] if album else era_name}**\n'
                 f'-# Alt Name(s): **{', '.join(track_titles) if track_titles else 'N/A'}**\n'
                 f'-# Engineer(s): **{engineers}**\n'
                 f'-# Producer(s): **{producers}**'
-            ))
-
-            container.add_item(section)
+            )
+            if image_url:
+                section = discord.ui.Section(
+                    accessory=discord.ui.Thumbnail(media=image_url)
+                )
+                section.add_item(header)
+                container.add_item(section)
+            else:
+                container.add_item(header)
 
             downloads = song.get('downloads')
 

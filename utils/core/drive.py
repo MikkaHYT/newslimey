@@ -259,3 +259,161 @@ async def _request(
         ),
         status,
     )
+
+
+# ---------------------------------------------------------------------------
+# Upload statistics
+# ---------------------------------------------------------------------------
+
+
+@dataclass(slots=True, frozen=True)
+class UploadObject:
+    """One file in the drive's published uploads folder."""
+
+    user: str
+    key: str
+    name: str
+    size: int
+    #: POSIX timestamp of the object's last write, or ``0`` when unknown.
+    uploaded_at: float
+    page_url: str = ""
+
+
+@dataclass(slots=True, frozen=True)
+class Uploader:
+    """One uploader's totals, with their newest file when there is one."""
+
+    name: str
+    count: int
+    size: int
+    latest: UploadObject | None = None
+
+
+@dataclass(slots=True, frozen=True)
+class UploadStats:
+    """The drive's upload statistics (see ``GET /api/bot/uploadstats``)."""
+
+    generated_at: float
+    prefix: str
+    uploaders_total: int
+    files_total: int
+    size_total: int
+    uploaders: tuple[Uploader, ...] = ()
+    recent: tuple[UploadObject, ...] = ()
+    truncated: bool = False
+    #: Set only when the request asked about one uploader.
+    user: Uploader | None = None
+    user_files: tuple[UploadObject, ...] = ()
+
+
+def _upload_object(data: dict, user: str = "") -> UploadObject | None:
+    key = _text(data, "key")
+    if not key:
+        return None
+    return UploadObject(
+        user=_text(data, "user") or user,
+        key=key,
+        name=_text(data, "name") or key.rsplit("/", 1)[-1],
+        size=_as_int(data.get("size")),
+        uploaded_at=_as_int(data.get("lastModified")) / 1000,
+        page_url=_text(data, "url"),
+    )
+
+
+def _uploader(data: dict) -> Uploader | None:
+    name = _text(data, "name")
+    if not name:
+        return None
+    latest = data.get("latest")
+    return Uploader(
+        name=name,
+        count=_as_int(data.get("count")),
+        size=_as_int(data.get("bytes")),
+        latest=_upload_object(latest, name) if isinstance(latest, dict) else None,
+    )
+
+
+async def upload_stats(
+    *, user: str | None = None, limit: int = 25
+) -> UploadStats | None:
+    """Upload counts per person from the drive, or ``None`` when unavailable.
+
+    ``user`` asks for one uploader's full file list; ``limit`` caps how many
+    uploaders come back in the ordered summary. Nothing here mutates the
+    bucket, so a failed call simply leaves the command with nothing to show.
+    """
+    config = DriveConfig.from_env()
+    if config is None:
+        return None
+
+    params = {"limit": str(max(1, limit))}
+    if user:
+        params["user"] = user
+
+    try:
+        async with borrowed() as session:
+            async with session.get(
+                f"{config.base_url}/api/bot/uploadstats",
+                params=params,
+                headers={"Authorization": f"Bearer {config.api_key}"},
+                timeout=TIMEOUT,
+            ) as response:
+                status = response.status
+                body = await response.text()
+    except Exception:
+        logger.warning("Drive upload stats request failed", exc_info=True)
+        return None
+
+    try:
+        data = json.loads(body)
+    except ValueError:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+
+    if status != 200:
+        detail = " ".join(str(data.get("error") or body).split())[:200]
+        logger.warning(
+            "Drive upload stats failed (%s): %s", status, detail or "no detail"
+        )
+        return None
+
+    totals = data.get("totals")
+    if not isinstance(totals, dict):
+        totals = {}
+
+    uploaders = tuple(
+        parsed
+        for entry in data.get("uploaders") or []
+        if isinstance(entry, dict) and (parsed := _uploader(entry))
+    )
+    recent = tuple(
+        parsed
+        for entry in data.get("recent") or []
+        if isinstance(entry, dict) and (parsed := _upload_object(entry))
+    )
+
+    detail_user = None
+    user_files: tuple[UploadObject, ...] = ()
+    raw_user = data.get("user")
+    if isinstance(raw_user, dict):
+        detail_user = _uploader(raw_user)
+        user_files = tuple(
+            parsed
+            for entry in raw_user.get("files") or []
+            if isinstance(entry, dict)
+            and (parsed := _upload_object(entry, detail_user.name if detail_user else ""))
+        )
+
+    return UploadStats(
+        generated_at=_as_int(data.get("generatedAt")) / 1000,
+        prefix=_text(data, "prefix") or PUBLIC_FOLDER,
+        uploaders_total=_as_int(totals.get("users")),
+        files_total=_as_int(totals.get("count")),
+        size_total=_as_int(totals.get("bytes")),
+        uploaders=uploaders,
+        recent=recent,
+        truncated=_flag(data, "truncated"),
+        user=detail_user,
+        user_files=user_files,
+    )

@@ -3179,6 +3179,45 @@ class Moderation(commands.Cog, name="Moderation"):
             )
         await Embeds.success(ctx, "\n".join(lines), reply=False, delete_after=None)
 
+    async def _resolve_member(
+        self, guild: discord.Guild, identifier: str
+    ) -> discord.Member | discord.User | None:
+        """A member from an id, a mention, or part of a name."""
+        identifier = (identifier or "").strip()
+        if not identifier:
+            return None
+
+        mention = re.match(r"^<@!?(\d+)>$", identifier)
+        user_id: int | None = None
+        if mention:
+            user_id = int(mention.group(1))
+        elif re.match(r"^\d+$", identifier):
+            user_id = int(identifier)
+
+        if user_id is not None:
+            member = guild.get_member(user_id)
+            if member is not None:
+                return member
+            try:
+                return await self.bot.fetch_user(user_id)
+            except discord.NotFound:
+                return None
+
+        lowered = identifier.lower()
+        return discord.utils.find(
+            lambda m: lowered in m.name.lower(), guild.members
+        )
+
+    @staticmethod
+    def _parse_duration(duration: str | None, reason: str) -> tuple[int | None, str]:
+        """``duration`` in seconds, and the reason with a bad duration folded in."""
+        if not duration:
+            return None, reason or "No reason provided"
+        try:
+            return humanfriendly.parse_timespan(duration), reason or "No reason provided"
+        except humanfriendly.InvalidTimespan:
+            return None, f"{duration} {reason or ''}".strip() or "No reason provided"
+
     @commands.command(name="jail", description="Jail a user in the server.")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
@@ -3191,27 +3230,7 @@ class Moderation(commands.Cog, name="Moderation"):
         *,
         reason: str = "No reason provided",
     ):
-
-        member = None
-        if re.match(r"^\d+$", identifier):
-            try:
-                member = ctx.guild.get_member(int(identifier))
-                if not member:
-                    member = await self.bot.fetch_user(int(identifier))
-            except discord.NotFound:
-                pass
-
-        elif re.match(r"^<@!?(\d+)>$", identifier):
-            mention_match = re.match(r"^<@!?(\d+)>$", identifier)
-            mention_id = mention_match.group(1)
-            member = ctx.guild.get_member(int(mention_id))
-            if not member:
-                member = await self.bot.fetch_user(int(mention_id))
-        else:
-            identifier_l = identifier.lower()
-            member = discord.utils.find(
-                lambda m: identifier_l in m.name.lower(), ctx.guild.members
-            )
+        member = await self._resolve_member(ctx.guild, identifier)
 
         if not member:
             return await Embeds.error(ctx, f"No user found with `{identifier}`.", reply=False)
@@ -3222,15 +3241,7 @@ class Moderation(commands.Cog, name="Moderation"):
         if member.top_role >= ctx.author.top_role:
             return await Embeds.error(ctx, "🚫 You cannot jail someone with an equal or higher role.", reply=False)
 
-        duration_seconds = None
-        if duration:
-            try:
-                duration_seconds = humanfriendly.parse_timespan(duration)
-                reason_text = reason or "No reason provided"
-            except humanfriendly.InvalidTimespan:
-                reason_text = f"{duration} {reason or ''}".strip() or "No reason provided"
-        else:
-            reason_text = reason or "No reason provided"
+        duration_seconds, reason_text = self._parse_duration(duration, reason)
 
         ok, message = await self.jail_member(
             ctx.guild,
@@ -3245,6 +3256,46 @@ class Moderation(commands.Cog, name="Moderation"):
             embed=discord.Embed(description=message, color=discord.Color.blurple())
         )
 
+    @commands.command(name="kill", description="Kill a user in the server.")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @commands.bot_has_permissions(manage_roles=True)
+    async def kill(
+        self,
+        ctx: Context,
+        identifier: str,
+        duration: str = None,
+        *,
+        reason: str = "No reason provided",
+    ):
+        """Apply the punishment, but every message says they were killed."""
+        member = await self._resolve_member(ctx.guild, identifier)
+
+        if not member:
+            return await Embeds.error(ctx, f"No user found with `{identifier}`.", reply=False)
+
+        if not isinstance(member, discord.Member):
+            return await Embeds.error(ctx, "That user is not in this server, so they can't be killed.", reply=False)
+
+        if member.top_role >= ctx.author.top_role:
+            return await Embeds.error(ctx, "🚫 You cannot kill someone with an equal or higher role.", reply=False)
+
+        duration_seconds, reason_text = self._parse_duration(duration, reason)
+
+        ok, message = await self.jail_member(
+            ctx.guild,
+            member,
+            moderator=ctx.author,
+            reason=reason_text,
+            duration_seconds=duration_seconds,
+            label="killed",
+        )
+        if not ok:
+            return await Embeds.error(ctx, message, reply=False)
+        await ctx.reply(
+            embed=discord.Embed(description=message, color=discord.Color.dark_red())
+        )
+
     async def jail_member(
         self,
         guild: discord.Guild,
@@ -3253,6 +3304,7 @@ class Moderation(commands.Cog, name="Moderation"):
         moderator=None,
         reason: str = "No reason provided",
         duration_seconds: Optional[int] = None,
+        label: str = "jailed",
     ) -> tuple[bool, str]:
         """Jail *member* and record the punishment.
 
@@ -3262,11 +3314,16 @@ class Moderation(commands.Cog, name="Moderation"):
         "strip all roles" is off), apply the jail role, persist the case and
         schedule an automatic release when a duration is given. Returns
         ``(ok, message)`` where *message* explains the outcome and is safe to
-        show or log.
+        show or log. ``label`` is the word used for the outcome in every
+        member-facing message, which is how ``kill`` jails someone without ever
+        saying so.
         """
         jail_settings = await self.bot.database.get_jail_settings(guild.id)
         if not jail_settings or not jail_settings.jail_role_id:
-            return False, "No jail settings found. Run `!jailsetup` first."
+            return False, (
+                f"No jail settings found, so nobody can be {label}. "
+                "Run `!jailsetup` first."
+            )
 
         jail_role = guild.get_role(jail_settings.jail_role_id)
         jail_channel = guild.get_channel(jail_settings.jail_channel_id)
@@ -3275,7 +3332,9 @@ class Moderation(commands.Cog, name="Moderation"):
 
         me = guild.me
         if me is None or member.top_role >= me.top_role:
-            return False, "🚫 I cannot jail someone with an equal or higher role than me."
+            # Worded for both jail and kill: the command says which outcome it
+            # wanted, and this only has to explain why it could not happen.
+            return False, "🚫 I cannot punish someone with an equal or higher role than me."
         if jail_role.position >= me.top_role.position:
             return False, (
                 "🚫 I cannot assign the jail role because my role is not high enough. "
@@ -3336,7 +3395,7 @@ class Moderation(commands.Cog, name="Moderation"):
 
         jail_msg = discord.Embed(
             description=(
-                f"**{member}**, you have been jailed"
+                f"**{member}**, you have been {label}"
                 f"{' until ' + jailed_until.isoformat() if jailed_until else ''}."
             ),
             color=discord.Color.greyple(),
@@ -3356,17 +3415,27 @@ class Moderation(commands.Cog, name="Moderation"):
             moderator=actor,
             reason=reason,
             duration_seconds=duration_seconds,
+            action=label,
         )
 
         if duration_seconds:
-            asyncio.create_task(self._auto_unjail(guild.id, member.id, duration_seconds))
+            asyncio.create_task(
+                self._auto_unjail(
+                    guild.id,
+                    member.id,
+                    duration_seconds,
+                    label="revived" if label == "killed" else "released",
+                )
+            )
 
         return True, (
-            f"{member.name} has been jailed "
+            f"{member.name} has been {label} "
             f"{'until ' + jailed_until.isoformat() if jailed_until else 'indefinitely'}."
         )
 
-    async def _auto_unjail(self, guild_id: int, user_id: int, delay: int):
+    async def _auto_unjail(
+        self, guild_id: int, user_id: int, delay: int, *, label: str = "released"
+    ):
         """Helper to sleep then restore a jailed user."""
         await asyncio.sleep(delay)
 
@@ -3413,21 +3482,35 @@ class Moderation(commands.Cog, name="Moderation"):
                 reason="Jail expired",
                 released=True,
                 automatic=True,
+                action=label,
             )
 
             channel = guild.get_channel(jail_settings.jail_channel_id)
             if channel:
-                embed = discord.Embed(
-                    description=f"{member.mention} has been released (jail time expired).",
-                    color=discord.Color.green(),
-                )
+                if label == "released":
+                    text = f"{member.mention} has been released (jail time expired)."
+                else:
+                    text = f"{member.mention} has been {label}."
+                embed = discord.Embed(description=text, color=discord.Color.green())
                 await channel.send(embed=embed)
 
-    @commands.command(name="unjail", description="Release a user from jail.")
-    @commands.guild_only()
-    @commands.has_permissions(manage_messages=True)
-    @commands.bot_has_permissions(manage_roles=True)
-    async def unjail(self, ctx: Context, identifier: str):
+    async def _release_target(
+        self,
+        ctx: Context,
+        identifier: str,
+        *,
+        label: str,
+        inactive: str,
+        log_reason: str,
+        log_author: str,
+    ) -> None:
+        """Take the jail role off *identifier* and give their roles back.
+
+        Shared by ``unjail`` and ``revive`` so the role handling, the database
+        cleanup and the server-log card are identical; only the words change.
+        ``inactive`` is the error shown when the target is not jailed, and
+        ``label`` is how the outcome is described everywhere a member sees it.
+        """
         guild_id = ctx.guild.id
 
         jail_settings = await self.bot.database.get_jail_settings(guild_id)
@@ -3438,47 +3521,27 @@ class Moderation(commands.Cog, name="Moderation"):
         if not jail_role:
             return await Embeds.error(ctx, "🚫 The jail role no longer exists or is misconfigured.", reply=False)
 
-        member = None
-        if re.match(r"^\d+$", identifier):
-            try:
-                member = ctx.guild.get_member(int(identifier))
-                if not member:
-                    member = await self.bot.fetch_user(int(identifier))
-            except discord.NotFound:
-                pass
-
-        elif re.match(r"^<@!?(\d+)>$", identifier):
-            mention_match = re.match(r"^<@!?(\d+)>$", identifier)
-            mention_id = mention_match.group(1)
-            member = ctx.guild.get_member(int(mention_id))
-            if not member:
-                member = await self.bot.fetch_user(int(mention_id))
-
-        else:
-            lowered = identifier.lower()
-            member = discord.utils.find(
-                lambda m: lowered in m.name.lower(), ctx.guild.members
-            )
+        member = await self._resolve_member(ctx.guild, identifier)
 
         if not member:
             return await Embeds.error(ctx, f"No user found with the identifier: `{identifier}`.", reply=False)
 
         if not isinstance(member, discord.Member):
-            return await Embeds.error(ctx, "That user is not in this server, so I can't unjail them.", reply=False)
+            return await Embeds.error(ctx, "That user is not in this server, so I can't release them.", reply=False)
 
         jail_channel = ctx.guild.get_channel(jail_settings.jail_channel_id)
         if not jail_channel:
             return await Embeds.error(ctx, "🚫 The jail channel is misconfigured or no longer exists.", reply=False)
 
         if jail_role not in member.roles:
-            return await Embeds.error(ctx, f"**{member.name}** is not currently jailed.", reply=False)
+            return await Embeds.error(ctx, inactive.format(name=member.name), reply=False)
 
         if jail_role.position >= ctx.guild.me.top_role.position:
             return await Embeds.error(ctx, "🚫 I cannot remove the jail role because my highest role is not above it. "
                         "Please move my bot role above the jail role in the server settings.", reply=False)
 
         try:
-            await member.remove_roles(jail_role, reason="Unjailed by moderator")
+            await member.remove_roles(jail_role, reason=log_reason)
         except discord.Forbidden:
             return await Embeds.error(ctx, "🚫 Failed to remove the jail role due to missing permissions.", reply=False)
 
@@ -3498,7 +3561,7 @@ class Moderation(commands.Cog, name="Moderation"):
             if roles_to_restore:
                 try:
                     await member.add_roles(
-                        *roles_to_restore, reason="Restoring roles after unjail"
+                        *roles_to_restore, reason=f"Restoring roles after {label}"
                     )
                 except discord.Forbidden:
                     skipped_names = [r.name for r in roles_to_restore]
@@ -3509,7 +3572,7 @@ class Moderation(commands.Cog, name="Moderation"):
         # The role-restore snapshot was consumed by the automatic restore above.
         await self.bot.database.remove_user_roles(member.id)
 
-        description = f"**{member.name}** has been released from jail!"
+        description = f"**{member.name}** has been {label}!"
         if skipped_roles:
             description += (
                 "\n\n⚠️ I was unable to restore these roles because they are higher "
@@ -3525,21 +3588,50 @@ class Moderation(commands.Cog, name="Moderation"):
             ctx.guild,
             member,
             moderator=ctx.author,
-            reason="Released from jail",
+            reason=log_reason,
             released=True,
+            action=label,
         )
 
         try:
             announce_embed = discord.Embed(
-                description=f"{member.mention} has been released from jail by {ctx.author.mention}.",
+                description=f"{member.mention} has been {label} by {ctx.author.mention}.",
                 color=discord.Color.green(),
             )
             announce_embed.set_author(
-                name="Automatic Unjail", icon_url=self.utils.get_avatar_url(ctx.author)
+                name=log_author, icon_url=self.utils.get_avatar_url(ctx.author)
             )
             await jail_channel.send(embed=announce_embed)
         except discord.Forbidden:
             pass
+
+    @commands.command(name="unjail", description="Release a user from jail.")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @commands.bot_has_permissions(manage_roles=True)
+    async def unjail(self, ctx: Context, identifier: str):
+        await self._release_target(
+            ctx,
+            identifier,
+            label="released from jail",
+            inactive="**{name}** is not currently jailed.",
+            log_reason="Released from jail",
+            log_author="Automatic Unjail",
+        )
+
+    @commands.command(name="revive", description="Revive a killed user.")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @commands.bot_has_permissions(manage_roles=True)
+    async def revive(self, ctx: Context, identifier: str):
+        await self._release_target(
+            ctx,
+            identifier,
+            label="revived",
+            inactive="**{name}** isn't dead, so there is nothing to revive.",
+            log_reason="Revived",
+            log_author="Revived",
+        )
 
     @commands.group(name="antiaudio", aliases=["antimp3", "antiwav",], invoke_without_command=True, description="Manage the Anti-Audio feature.")
     @commands.guild_only()

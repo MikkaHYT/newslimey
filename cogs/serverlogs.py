@@ -270,8 +270,14 @@ class ServerLogs(commands.Cog):
         duration_seconds: int | None = None,
         released: bool = False,
         automatic: bool = False,
+        action: str | None = None,
     ) -> None:
-        """Post a jail or release card to the dedicated ``jails`` channel."""
+        """Post a jail or release card to the dedicated ``jails`` channel.
+
+        ``action`` renames the card for commands that use the jail roles under
+        their own wording — ``kill`` says the member was killed, ``revive``
+        says they were revived, and the log should not give the game away.
+        """
         if guild is None:
             return
         avatar = getattr(getattr(member, "display_avatar", None), "url", None)
@@ -281,10 +287,15 @@ class ServerLogs(commands.Cog):
             f"(`{getattr(moderator, 'id', 0)}`)"
         )
         fields: list[tuple[str, Any, bool]] = [("By", by, True)]
+        released_words = {None, "released", "released from jail"}
         if released:
             title, color = ("🔓 Jail Expired" if automatic else "🔓 Member Released"), GREEN
+            if action not in released_words:
+                title = f"🔓 Member {action.title()}"
         else:
             title, color = "⛓️ Member Jailed", RED
+            if action not in (None, "jailed"):
+                title = f"⛓️ Member {action.title()}"
             if duration_seconds:
                 fields.append(("Duration", _duration(duration_seconds), True))
         fields.append(("Reason", reason or "*no reason given*", False))

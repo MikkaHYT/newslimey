@@ -50,6 +50,10 @@ BOT_ADMINS_KEY = "bot_admins"
 #: Managed with `!admin crashadmin add|remove`.
 CRASH_ADMINS_KEY = "crash_admins"
 
+#: Bot-wide: user IDs allowed to use `!buildcommand` in any server, even
+#: without Administrator there. Managed with `!admin builder allow|deny`.
+BUILDER_USERS_KEY = "builder_users"
+
 #: Bot-wide: guild ids whose commands are kept out of the developer-channel
 #: command log, as a JSON list of ids. Missing or empty means every server is
 #: logged, which is the default. Managed with `!admin logs exclude|include`.
